@@ -137,9 +137,9 @@ def generate_sphere_phantom(
     instance_numbers = list(range(1, total_written + 1))
 
     if shuffle_filenames:
-        random.seed(42)  # Deterministic seed for reproducible tests
-        random.shuffle(slices_data)
-        random.shuffle(instance_numbers)
+        rng = random.Random(42)
+        rng.shuffle(slices_data)
+        rng.shuffle(instance_numbers)
 
     created_files: List[Path] = []
 

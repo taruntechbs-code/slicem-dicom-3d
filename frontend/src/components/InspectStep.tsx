@@ -80,6 +80,9 @@ export const InspectStep: React.FC<InspectStepProps> = ({
 }) => {
   const structures = activeCase.structures;
   const scan = activeCase.scan;
+  const calibratedHU = scan.modality === 'CT' && scan.intensity_unit === 'HU';
+  const thresholdResult = ['intensity_otsu', 'phantom_threshold', 'ct_bone_threshold']
+    .includes(activeCase.segmentation.model_used ?? '');
 
   // Meshing configuration controls
   const [smoothIterations, setSmoothIterations] = useState<number>(20);
@@ -213,10 +216,10 @@ export const InspectStep: React.FC<InspectStepProps> = ({
   const filteredStructures = structures.filter((st) => {
     const matchesSearch =
       searchQuery.trim() === '' ||
-      st.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      formatStructureName(st.name).toLowerCase().includes(searchQuery.toLowerCase());
+      (st.display_name ?? formatStructureName(st.name)).toLowerCase().includes(searchQuery.toLowerCase()) ||
+      (!st.display_name && st.name.toLowerCase().includes(searchQuery.toLowerCase()));
     const matchesGroup =
-      selectedGroup === 'All' || getAnatomicalGroup(st.name) === selectedGroup;
+      thresholdResult || selectedGroup === 'All' || getAnatomicalGroup(st.name) === selectedGroup;
     return matchesSearch && matchesGroup;
   });
 
@@ -450,7 +453,7 @@ export const InspectStep: React.FC<InspectStepProps> = ({
           <div className="p-4 rounded-2xl bg-[#141416] border border-white/[0.08] space-y-3">
             <div className="flex items-center justify-between">
               <span className="text-[11px] font-medium tracking-tight text-[#86868B]">
-                Anatomical Structures ({filteredStructures.length} / {structures.length})
+                {thresholdResult ? 'Threshold Regions' : 'Anatomical Structures'} ({filteredStructures.length} / {structures.length})
               </span>
               <div className="flex items-center gap-1.5 text-[10px]">
                 <button
@@ -488,8 +491,9 @@ export const InspectStep: React.FC<InspectStepProps> = ({
                 <button
                   key={group}
                   onClick={() => setSelectedGroup(group)}
+                  disabled={thresholdResult && group !== 'All'}
                   className={`px-2.5 py-0.5 rounded-full whitespace-nowrap transition-all ${
-                    selectedGroup === group
+                    (thresholdResult ? 'All' : selectedGroup) === group
                       ? 'bg-[#0A84FF] text-white font-medium'
                       : 'bg-[#1C1C1E] text-[#86868B] hover:text-[#F5F5F7] border border-white/[0.04]'
                   }`}
@@ -528,7 +532,7 @@ export const InspectStep: React.FC<InspectStepProps> = ({
                             style={{ backgroundColor: color }}
                           />
                           <span className="font-medium text-[#F5F5F7] truncate">
-                            {formatStructureName(st.name)}
+                            {st.display_name ?? formatStructureName(st.name)}
                           </span>
                         </div>
                         <button
@@ -585,7 +589,7 @@ export const InspectStep: React.FC<InspectStepProps> = ({
                     }}
                   />
                   <span className="font-semibold text-sm text-[#F5F5F7] truncate">
-                    {formatStructureName(selectedStructure.name)}
+                    {selectedStructure.display_name ?? formatStructureName(selectedStructure.name)}
                   </span>
                 </div>
                 <span
@@ -629,7 +633,7 @@ export const InspectStep: React.FC<InspectStepProps> = ({
                 </div>
 
                 <div className="p-2.5 rounded-xl bg-[#1C1C1E]/60 border border-white/[0.04]">
-                  <span className="text-[10px] text-[#86868B] block">Cortical Thickness</span>
+                  <span className="text-[10px] text-[#86868B] block">Mean Thickness</span>
                   <span className="font-mono tabular-nums font-semibold text-sm text-[#0A84FF] mt-0.5 block">
                     {selectedStructure.mean_thickness_mm !== null
                       ? `${selectedStructure.mean_thickness_mm.toLocaleString('en-US', {
@@ -647,7 +651,7 @@ export const InspectStep: React.FC<InspectStepProps> = ({
                       minimumFractionDigits: 1,
                       maximumFractionDigits: 1,
                     })}
-                    {scan.modality === 'CT' ? ' HU' : ''}
+                    {calibratedHU ? ' HU' : ''}
                   </span>
                 </div>
 
@@ -689,7 +693,7 @@ export const InspectStep: React.FC<InspectStepProps> = ({
                 )}
 
                 {/* Tissue Composition Breakdown (CT Scans) */}
-                {selectedStructure.tissue_composition && scan.modality === 'CT' && (
+                {selectedStructure.tissue_composition && calibratedHU && (
                   <div className="p-2.5 rounded-xl bg-[#1C1C1E]/60 border border-white/[0.04] space-y-2 col-span-2">
                     <div className="flex items-center justify-between text-[11px]">
                       <span className="text-[#86868B] font-medium">Tissue Composition</span>

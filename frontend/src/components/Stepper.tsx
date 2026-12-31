@@ -18,9 +18,10 @@ export const STEPS: StepItem[] = [
 interface StepperProps {
   currentStep: number;
   onSelectStep: (stepId: number) => void;
+  maxStep?: number;
 }
 
-export const Stepper: React.FC<StepperProps> = ({ currentStep, onSelectStep }) => {
+export const Stepper: React.FC<StepperProps> = ({ currentStep, onSelectStep, maxStep = STEPS.length }) => {
   return (
     <nav aria-label="Pipeline Progress" className="w-full">
       <div className="w-full bg-[#141416] p-1 rounded-full border border-white/[0.08] flex items-center justify-between gap-1">
@@ -33,7 +34,8 @@ export const Stepper: React.FC<StepperProps> = ({ currentStep, onSelectStep }) =
               key={step.id}
               type="button"
               onClick={() => onSelectStep(step.id)}
-              className={`flex-1 py-1.5 px-3 rounded-full text-xs font-medium transition-all duration-200 flex items-center justify-center gap-1.5 outline-none ${
+              disabled={step.id > maxStep}
+              className={`flex-1 py-1.5 px-3 rounded-full text-xs font-medium transition-all duration-200 flex items-center justify-center gap-1.5 outline-none disabled:cursor-not-allowed disabled:opacity-50 ${
                 isActive
                   ? 'bg-[#2C2C2E] text-[#F5F5F7] shadow-sm'
                   : isCompleted

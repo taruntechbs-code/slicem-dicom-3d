@@ -134,7 +134,7 @@ def load_or_generate_preset(slug: str, workspace_dir: Path) -> CaseReport:
     )
 
     # Stop 2: Verify Geometry
-    analyze_dicom_series(dcm_dir, case_dir, case_id)
+    analyze_dicom_series(dcm_dir, case_dir, case_id, synthetic_phantom=True)
 
     # Stop 3: Correct Geometry & Optional Motion
     iso_img, geom_dict = correct_volume_geometry(case_dir, isotropic_spacing_mm=1.0)
@@ -144,10 +144,12 @@ def load_or_generate_preset(slug: str, workspace_dir: Path) -> CaseReport:
             iso_img,
             max_shift_mm=spec["motion_shift_mm"],
             seed=42,
+            calibrated_hu=geom_dict["calibrated_hu"],
         )
         corrected_img, motion_stats = correct_slice_motion(
             perturbed_img,
             known_initial_shifts_mm=true_shifts,
+            calibrated_hu=geom_dict["calibrated_hu"],
         )
         sitk.WriteImage(corrected_img, str(case_dir / "volume_corrected.nii.gz"))
 

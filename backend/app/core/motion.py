@@ -16,13 +16,28 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import SimpleITK as sitk
 
+from app.core.geometry import intensity_background
 from app.models.schemas import MotionReport
+
+
+def _in_plane_slice(volume: np.ndarray, index: int, spacing_xy: Tuple[float, float]) -> sitk.Image:
+    """Represent a parallel slice in its own 2D millimetre coordinates.
+
+    Dropping a patient axis from an oblique/sagittal 3D direction can distort
+    or collapse the 2D basis. The 3D patient affine is restored after joining
+    slices on the same reference lattice.
+    """
+    plane = sitk.GetImageFromArray(volume[index])
+    plane.SetSpacing(spacing_xy)
+    return plane
 
 
 def inject_slice_motion(
     img: sitk.Image,
     max_shift_mm: float = 5.0,
     seed: int = 42,
+    *,
+    calibrated_hu: bool = False,
 ) -> Tuple[sitk.Image, List[float]]:
     """Inject deterministic in-plane translations into interior non-empty slices.
 
@@ -42,14 +57,15 @@ def inject_slice_motion(
     size = img.GetSize()  # (X, Y, Z)
     num_slices = size[2]
 
-    default_bg = -1000.0 if np.min(sitk.GetArrayViewFromImage(img)) < -500.0 else 0.0
+    volume = sitk.GetArrayViewFromImage(img)
+    spacing_xy = img.GetSpacing()[:2]
+    default_bg = intensity_background(volume, calibrated_hu)
 
     # Identify non-empty slices
     non_empty_indices: List[int] = []
     for z in range(num_slices):
-        slice_2d = img[:, :, z]
-        arr_2d = sitk.GetArrayViewFromImage(slice_2d)
-        if float(np.std(arr_2d)) > 15.0 and float(np.max(arr_2d)) > -500.0:
+        arr_2d = volume[z]
+        if _has_slice_content(arr_2d, calibrated_hu):
             non_empty_indices.append(z)
 
     # Interior non-empty slices exclude the first and last non-empty anchor slices
@@ -59,7 +75,7 @@ def inject_slice_motion(
     shift_magnitudes_mm: List[float] = []
 
     for z in range(num_slices):
-        slice_2d = img[:, :, z]
+        slice_2d = _in_plane_slice(volume, z, spacing_xy)
 
         if z in interior_set and max_shift_mm > 1e-4:
             # Generate random angle and magnitude in [0.4 * max_shift, max_shift]
@@ -90,11 +106,17 @@ def inject_slice_motion(
     return perturbed_img, shift_magnitudes_mm
 
 
+def _has_slice_content(values: np.ndarray, calibrated_hu: bool) -> bool:
+    return float(np.std(values)) > 15.0 and (not calibrated_hu or float(np.max(values)) > -500.0)
+
+
 def correct_slice_motion(
     img: sitk.Image,
     known_initial_shifts_mm: Optional[List[float]] = None,
     case_dir: Optional[Path] = None,
     max_expected_shift: float = 8.0,
+    *,
+    calibrated_hu: bool = False,
 ) -> Tuple[sitk.Image, Dict[str, Any]]:
     """Perform slice-by-slice 2D rigid registration along Z to correct motion artifacts.
 
@@ -111,7 +133,8 @@ def correct_slice_motion(
     spacing = img.GetSpacing()
     min_voxel_spacing = float(min(spacing))
 
-    default_bg = -1000.0 if np.min(sitk.GetArrayViewFromImage(img)) < -500.0 else 0.0
+    volume = sitk.GetArrayViewFromImage(img)
+    default_bg = intensity_background(volume, calibrated_hu)
 
     aligned_slices: List[sitk.Image] = []
     initial_shifts_mm: List[float] = []
@@ -120,9 +143,9 @@ def correct_slice_motion(
     reference_slice: Optional[sitk.Image] = None
 
     for z in range(num_slices):
-        slice_2d = img[:, :, z]
-        arr = sitk.GetArrayViewFromImage(slice_2d)
-        has_content = float(np.std(arr)) > 15.0 and float(np.max(arr)) > -500.0
+        slice_2d = _in_plane_slice(volume, z, spacing[:2])
+        arr = volume[z]
+        has_content = _has_slice_content(arr, calibrated_hu)
 
         known_init = known_initial_shifts_mm[z] if known_initial_shifts_mm and z < len(known_initial_shifts_mm) else 0.0
 
@@ -143,8 +166,8 @@ def correct_slice_motion(
 
         # Register slice_2d (moving) to reference_slice (fixed)
         arr_ref = sitk.GetArrayViewFromImage(reference_slice)
-        mask_ref = arr_ref > -200.0 if default_bg < -500.0 else arr_ref > np.mean(arr_ref)
-        mask_mov = arr > -200.0 if default_bg < -500.0 else arr > np.mean(arr)
+        mask_ref = arr_ref > (-200.0 if calibrated_hu else np.mean(arr_ref))
+        mask_mov = arr > (-200.0 if calibrated_hu else np.mean(arr))
 
         if np.any(mask_ref) and np.any(mask_mov):
             y_r, x_r = np.where(mask_ref)
@@ -205,7 +228,7 @@ def correct_slice_motion(
         else:
             initial_shifts_mm.append(round(rec_mag, 4))
             arr_al = sitk.GetArrayViewFromImage(aligned_slice)
-            mask_al = arr_al > -200.0 if default_bg < -500.0 else arr_al > np.mean(arr_al)
+            mask_al = arr_al > (-200.0 if calibrated_hu else np.mean(arr_al))
             if np.any(mask_ref) and np.any(mask_al):
                 y_a, x_a = np.where(mask_al)
                 res_shift = float(np.hypot(

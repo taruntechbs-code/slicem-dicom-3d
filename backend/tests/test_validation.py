@@ -121,6 +121,8 @@ def test_api_benchmark_endpoints(client, monkeypatch):
         assert runs[0]["run_id"] == run_id
         assert runs[0]["mode"] == "phantom"
         assert runs[0]["total_cases"] == 3
+        assert runs[0]["passed_cases"] == summary["passed_cases"]
+        assert runs[0]["overall_pass_rate"] == summary["overall_pass_rate"]
 
         # 4. Fetch benchmark detail
         res_get = client.get(f"/api/benchmarks/{run_id}")
@@ -129,6 +131,7 @@ def test_api_benchmark_endpoints(client, monkeypatch):
         assert detail["run_id"] == run_id
         assert detail["total_cases"] == 3
         assert len(detail["rows"]) == 3
+        assert detail == summary
 
         # 5. Invalid run_id traversal test
         res_bad = client.get("/api/benchmarks/../../etc/passwd")

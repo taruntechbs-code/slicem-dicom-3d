@@ -15,14 +15,14 @@ export interface BenchmarkRow {
   case_name: string;
   structure_name: string;
   engine: string;
-  dice: number;
+  dice: number | null;
   msd_mm: number | null;
   hd95_mm: number | null;
-  vol_err_pct: number;
+  vol_err_pct: number | null;
   vol_gt_mm3: number;
   vol_pred_mm3: number;
   runtime_sec: number;
-  peak_vram_mb: number;
+  peak_vram_mb: number | null;
   passed_all_targets: boolean;
   misses: string[];
 }

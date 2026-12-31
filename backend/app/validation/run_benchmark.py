@@ -1,499 +1,358 @@
-"""Benchmark Suite CLI and Runner (Phase 5).
-
-Runs deterministic clinical benchmarks against analytical ground truth (phantom mode)
-or multi-case medical imaging datasets (dataset mode), evaluating:
-- Geometry deskewing & isotropic resampling
-- Motion detection & slice-to-slice correction
-- Anatomical segmentation accuracy (DSC, MSD, HD95, Volume Error)
-- Watertight & manifold 3D mesh surface reconstruction
-- SliceM acceptance targets & explicit reporting of misses.
-"""
+"""Phantom and paired NIfTI benchmark runners and command-line entry point."""
 
 import argparse
-import csv
 from datetime import datetime
+from importlib import metadata
 import json
 import logging
 from pathlib import Path
-import tempfile
+import platform
+import subprocess
+from tempfile import TemporaryDirectory
 import time
-from typing import Any, Dict, List, Optional
-import uuid
 
 import numpy as np
 import SimpleITK as sitk
 
-from app.config import WORKSPACE_DIR, ensure_workspace
+from app import config
 from app.core.analytics import compute_structure_analytics
 from app.core.geometry import analyze_dicom_series, correct_volume_geometry
 from app.core.mesh import generate_structure_meshes
 from app.core.motion import correct_slice_motion, inject_slice_motion
 from app.core.phantoms import generate_sphere_phantom
-from app.core.segment import run_segmentation
-from app.validation.metrics import (
-    TARGET_DICE,
-    TARGET_HD95_MM,
-    TARGET_MSD_MM,
-    TARGET_RUNTIME_SEC,
-    TARGET_VOL_ERR_PCT,
-    compute_segmentation_metrics,
-)
+from app.core.segment import execute_segmentation, prepare_segmentation, run_segmentation
+from app.core.segmentation_policy import MODEL_ENGINES, THRESHOLD_ENGINES, SegmentationRequestError, SegmentationResultError
+from app.validation.benchmark_storage import publish_summary, utc_now
+from app.validation.dataset import DatasetCase, DatasetIssue, DatasetOptions, discover_dataset, initialize_case
+from app.validation.metrics import ACCURACY_METRICS, TARGET_RUNTIME_SEC, TARGETS, compute_segmentation_metrics
 
 logger = logging.getLogger("slicem.validation.benchmark")
 
+PHANTOM_SEED = 42
+PHANTOM_CONFIG = {
+    "matrix_size": (60, 128, 128),
+    "pixel_spacing_mm": (1.0, 1.0),
+    "slice_spacing_mm": 2.0,
+    "radius_mm": 30.0,
+    "sphere_hu": 400.0,
+    "background_hu": -1000.0,
+}
+PHANTOM_CASES = (
+    ("CASE-BENCH-01-CLEAN", "Orthogonal Clean Sphere", False, 0.0, 0.0),
+    ("CASE-BENCH-02-TILT", "12° Gantry Tilted Sphere", True, 12.0, 0.0),
+    ("CASE-BENCH-03-MOTION", "5mm Motion-Perturbed Sphere", False, 0.0, 5.0),
+)
 
-def get_peak_memory_mb() -> float:
-    """Query peak VRAM or unified memory allocated."""
+
+def _source_version() -> dict:
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", "--no-optional-locks", *args], cwd=config.REPO_ROOT,
+            stderr=subprocess.DEVNULL, text=True, timeout=3,
+        ).strip()
+
     try:
-        import torch
-
-        if torch.cuda.is_available():
-            return float(round(torch.cuda.max_memory_allocated() / (1024 * 1024), 2))
-        if hasattr(torch, "mps") and hasattr(torch.mps, "current_allocated_memory"):
-            return float(round(torch.mps.current_allocated_memory() / (1024 * 1024), 2))
-    except Exception:
-        pass
-    return 0.0
+        return {"git_revision": git("rev-parse", "HEAD"), "git_worktree_dirty": bool(git("status", "--porcelain"))}
+    except (OSError, subprocess.SubprocessError):
+        return {"git_revision": None, "git_worktree_dirty": None}
 
 
-def _build_analytical_sphere_image(
-    ref_img: sitk.Image,
-    center_xyz_mm: List[float],
-    radius_mm: float,
-) -> sitk.Image:
-    """Construct an exact voxelized spherical binary ground-truth SimpleITK image."""
-    size = ref_img.GetSize()
-    spacing = ref_img.GetSpacing()
-    origin = ref_img.GetOrigin()
-
-    z_coords = np.arange(size[2], dtype=np.float64) * spacing[2] + origin[2]
-    y_coords = np.arange(size[1], dtype=np.float64) * spacing[1] + origin[1]
-    x_coords = np.arange(size[0], dtype=np.float64) * spacing[0] + origin[0]
-
-    Z, Y, X = np.meshgrid(z_coords, y_coords, x_coords, indexing="ij")
-    cx, cy, cz = center_xyz_mm
-    dist_sq = (X - cx) ** 2 + (Y - cy) ** 2 + (Z - cz) ** 2
-    gt_arr = (dist_sq <= (radius_mm**2)).astype(np.uint8)
-
-    gt_img = sitk.GetImageFromArray(gt_arr)
-    gt_img.CopyInformation(ref_img)
-    return gt_img
-
-
-def run_phantom_benchmark(
-    output_base_dir: Optional[Path] = None,
-    save_in_workspace: bool = True,
-) -> Dict[str, Any]:
-    """Execute the deterministic 3-case synthetic phantom benchmark suite.
-
-    Cases evaluated:
-      1. Clean sphere (orthogonal, no tilt, no motion)
-      2. 12 deg tilted sphere (shuffled filenames, gantry tilt deskewing)
-      3. 5 mm motion-perturbed sphere (slice-to-slice translation correction)
-
-    Returns:
-        Structured benchmark summary dict matching summary.json contract.
-    """
-    benchmarks_dir = (output_base_dir or WORKSPACE_DIR) / "benchmarks"
-    benchmarks_dir.mkdir(parents=True, exist_ok=True)
-
-    timestamp_str = datetime.utcnow().strftime("%Y%m%d-%H%M%S")
-    run_id = f"BENCH-PHANTOM-{timestamp_str}"
-    run_dir = benchmarks_dir / run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
-
-    cases_spec = [
-        {
-            "case_id": "CASE-BENCH-01-CLEAN",
-            "name": "Orthogonal Clean Sphere",
-            "shuffle": False,
-            "tilt_deg": 0.0,
-            "motion_shift_mm": 0.0,
-            "description": "Baseline ideal CT acquisition with 30mm sphere",
+def _provenance(runtime_scope: str) -> dict:
+    packages = {}
+    for package in ("numpy", "scipy", "SimpleITK", "nibabel", "pydicom", "vtk", "torch", "TotalSegmentator"):
+        try:
+            packages[package] = metadata.version(package)
+        except metadata.PackageNotFoundError:
+            packages[package] = None
+    return {
+        "source": _source_version(),
+        "python": platform.python_version(),
+        "architecture": platform.machine(),
+        "software_versions": packages,
+        "runtime_scope": runtime_scope,
+        "evaluation": {
+            "grid": "validated input/reference lattice in patient LPS millimetres",
+            "surfaces": "six-connected boundary voxel centres with Euclidean distances",
+            "msd": "mean of pooled bidirectional nearest surface distances",
+            "hd95": "linear 95th percentile of pooled bidirectional nearest surface distances",
+            "required_structures": "union of observed foreground IDs and explicitly mapped IDs",
+            "peak_accelerator_memory": "unavailable; CPU and independent model subprocess allocations are unreported",
         },
-        {
-            "case_id": "CASE-BENCH-02-TILT",
-            "name": "12° Gantry Tilted Sphere",
-            "shuffle": True,
-            "tilt_deg": 12.0,
-            "motion_shift_mm": 0.0,
-            "description": "Gantry tilt shear & scrambled instance sorting",
-        },
-        {
-            "case_id": "CASE-BENCH-03-MOTION",
-            "name": "5mm Motion-Perturbed Sphere",
-            "shuffle": False,
-            "tilt_deg": 0.0,
-            "motion_shift_mm": 5.0,
-            "description": "Slice-to-slice in-plane patient motion perturbation",
-        },
-    ]
-
-    all_rows: List[Dict[str, Any]] = []
-    misses_summary: List[Dict[str, Any]] = []
-
-    with tempfile.TemporaryDirectory() as suite_tmp:
-        suite_path = Path(suite_tmp)
-
-        for spec in cases_spec:
-            case_id = spec["case_id"]
-            dcm_dir = suite_path / f"dicom_{case_id}"
-            case_dir = suite_path / f"case_{case_id}"
-            case_dir.mkdir(parents=True, exist_ok=True)
-
-            t0 = time.perf_counter()
-
-            # 1. Generate phantom
-            phantom_out = generate_sphere_phantom(
-                dcm_dir,
-                matrix_size=(60, 128, 128),
-                pixel_spacing_mm=(1.0, 1.0),
-                slice_spacing_mm=2.0,
-                radius_mm=30.0,
-                sphere_hu=400.0,
-                background_hu=-1000.0,
-                shuffle_filenames=spec["shuffle"],
-                gantry_tilt_deg=spec["tilt_deg"],
-            )
-            gt_meta = phantom_out["ground_truth"]
-
-            # 2. Geometry analysis
-            report = analyze_dicom_series(dcm_dir, case_dir, case_id)
-
-            # 3. Geometry correction & deskewing
-            iso_img, geom_dict = correct_volume_geometry(case_dir, isotropic_spacing_mm=1.0)
-
-            # 4. Optional motion injection & correction
-            if spec["motion_shift_mm"] > 0.0:
-                perturbed_img, true_shifts = inject_slice_motion(
-                    iso_img,
-                    max_shift_mm=spec["motion_shift_mm"],
-                    seed=42,
-                )
-                corrected_img, motion_stats = correct_slice_motion(
-                    perturbed_img,
-                    known_initial_shifts_mm=true_shifts,
-                )
-                sitk.WriteImage(corrected_img, str(case_dir / "volume_corrected.nii.gz"))
-
-            # 5. Segmentation
-            seg_report = run_segmentation(case_dir, engine="phantom_threshold")
-
-            # 6. Meshing & Analytics
-            mesh_results = generate_structure_meshes(case_dir)
-            struct_reports = compute_structure_analytics(case_dir, mesh_results)
-
-            t_elapsed = round(time.perf_counter() - t0, 3)
-            peak_vram = get_peak_memory_mb()
-
-            # 7. Compare segmentation against analytical ground-truth sphere
-            pred_labels_path = case_dir / "labels.nii.gz"
-            pred_labels_img = sitk.ReadImage(str(pred_labels_path))
-
-            gt_labels_img = _build_analytical_sphere_image(
-                pred_labels_img,
-                gt_meta["center_xyz_mm"],
-                gt_meta["radius_mm"],
-            )
-
-            metrics_list = compute_segmentation_metrics(
-                pred_labels_img,
-                gt_labels_img,
-                label_map={1: "phantom_sphere"},
-            )
-
-            m = metrics_list[0] if metrics_list else {
-                "id": 1,
-                "name": "phantom_sphere",
-                "dice": 0.0,
-                "msd_mm": None,
-                "hd95_mm": None,
-                "vol_err_pct": 100.0,
-                "vol_gt_mm3": 113097.3,
-                "vol_pred_mm3": 0.0,
-                "passed_all_targets": False,
-                "misses": ["MISS: Metric calculation failed"],
-            }
-
-            # Check runtime target
-            row_misses = list(m["misses"])
-            if t_elapsed > TARGET_RUNTIME_SEC:
-                row_misses.append(f"Runtime {t_elapsed:.1f}s > target {TARGET_RUNTIME_SEC}s")
-
-            row_passed = m["passed_all_targets"] and (t_elapsed <= TARGET_RUNTIME_SEC)
-
-            row_entry = {
-                "case_id": case_id,
-                "case_name": spec["name"],
-                "structure_name": m["name"],
-                "engine": "phantom_threshold",
-                "dice": m["dice"],
-                "msd_mm": m["msd_mm"],
-                "hd95_mm": m["hd95_mm"],
-                "vol_err_pct": m["vol_err_pct"],
-                "vol_gt_mm3": m["vol_gt_mm3"],
-                "vol_pred_mm3": m["vol_pred_mm3"],
-                "runtime_sec": t_elapsed,
-                "peak_vram_mb": peak_vram,
-                "passed_all_targets": row_passed,
-                "misses": row_misses,
-            }
-            all_rows.append(row_entry)
-
-            if row_misses:
-                misses_summary.append({
-                    "case_id": case_id,
-                    "case_name": spec["name"],
-                    "structure_name": m["name"],
-                    "misses": row_misses,
-                })
-
-    passed_count = sum(1 for r in all_rows if r["passed_all_targets"])
-    pass_rate_pct = round(100.0 * passed_count / len(all_rows), 1) if all_rows else 0.0
-
-    summary: Dict[str, Any] = {
-        "run_id": run_id,
-        "created_at": datetime.utcnow().isoformat() + "Z",
-        "mode": "phantom",
-        "engine": "phantom_threshold",
-        "targets": {
-            "target_dice": TARGET_DICE,
-            "target_msd_mm": TARGET_MSD_MM,
-            "target_hd95_mm": TARGET_HD95_MM,
-            "target_vol_err_pct": TARGET_VOL_ERR_PCT,
-            "target_runtime_sec": TARGET_RUNTIME_SEC,
-        },
-        "total_cases": len(cases_spec),
-        "passed_cases": passed_count,
-        "overall_pass_rate": pass_rate_pct,
-        "rows": all_rows,
-        "misses_summary": misses_summary,
     }
 
-    # Write summary.json
-    summary_file = run_dir / "summary.json"
-    with open(summary_file, "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2)
 
-    # Write results.csv
-    csv_file = run_dir / "results.csv"
-    with open(csv_file, "w", newline="", encoding="utf-8") as f:
-        fieldnames = [
-            "case_id",
-            "case_name",
-            "structure_name",
-            "engine",
-            "dice",
-            "msd_mm",
-            "hd95_mm",
-            "vol_err_pct",
-            "vol_gt_mm3",
-            "vol_pred_mm3",
-            "runtime_sec",
-            "peak_vram_mb",
-            "passed_all_targets",
-            "misses",
-        ]
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        for r in all_rows:
-            r_copy = dict(r)
-            r_copy["misses"] = "; ".join(r_copy["misses"])
-            writer.writerow(r_copy)
+def _build_analytical_sphere_image(ref_img: sitk.Image, center_xyz_mm: list[float], radius_mm: float) -> sitk.Image:
+    """Sample an independently specified sphere at physical voxel centres."""
+    direction = np.reshape(ref_img.GetDirection(), (3, 3))
+    centre = direction.T @ (np.asarray(center_xyz_mm) - ref_img.GetOrigin())
+    x, y, z = [np.arange(n) * step - offset for n, step, offset in zip(
+        ref_img.GetSize(), ref_img.GetSpacing(), centre,
+    )]
+    distance_squared = z[:, None, None] ** 2 + y[None, :, None] ** 2 + x[None, None, :] ** 2
+    truth = sitk.GetImageFromArray((distance_squared <= radius_mm ** 2).astype(np.uint8))
+    truth.CopyInformation(ref_img)
+    return truth
 
-    logger.info(
-        "Phantom benchmark %s completed: %d/%d passed (%.1f%%). Results saved to %s",
-        run_id,
-        passed_count,
-        len(all_rows),
-        pass_rate_pct,
-        run_dir,
+
+def _failed_case(case_id: str, name: str, status: str, code: str, detail: str) -> dict:
+    return {
+        "case_id": case_id, "case_name": name, "status": status, "error_code": code, "detail": detail,
+        "engine": None, "device": None, "runtime_sec": None, "runtime_passed": None, "peak_vram_mb": None,
+        "memory_status": "unavailable", "spacing_mm_xyz": None, "ground_truth_resampled": None,
+        "evaluated_structures": 0, "passed_structures": 0, "failed_structures": 0, "undefined_metrics": 0,
+    }
+
+
+def _score_case(
+    case_id: str, case_name: str, metrics: list[dict], *, requested_engine: str, engine: str,
+    device: str | None, elapsed: float, spacing: list[float], resampled: bool,
+) -> tuple[dict, list[dict]]:
+    if not metrics:
+        return _failed_case(
+            case_id, case_name, "rejected", "no_evaluable_structures",
+            "The masks contain no foreground structures or declared required classes.",
+        ), []
+    runtime_passed = elapsed <= TARGET_RUNTIME_SEC
+    passed_structures = sum(row["passed_all_targets"] for row in metrics)
+    case_passed = passed_structures == len(metrics) and runtime_passed
+    memory_status = "unavailable_external_process" if engine in MODEL_ENGINES else "not_applicable_cpu"
+    case = {
+        "case_id": case_id, "case_name": case_name, "status": "passed" if case_passed else "failed",
+        "error_code": None, "detail": None, "engine": engine, "device": device,
+        "runtime_sec": elapsed, "runtime_passed": runtime_passed, "peak_vram_mb": None,
+        "memory_status": memory_status, "spacing_mm_xyz": spacing, "ground_truth_resampled": resampled,
+        "evaluated_structures": len(metrics), "passed_structures": passed_structures,
+        "failed_structures": len(metrics) - passed_structures,
+        "undefined_metrics": sum(row[name] is None for row in metrics for name in ACCURACY_METRICS),
+    }
+    rows = []
+    for metric in metrics:
+        row = {
+            **metric, "case_id": case_id, "case_name": case_name, "structure_name": metric["name"],
+            "engine": engine, "requested_engine": requested_engine, "device": device, "runtime_sec": elapsed,
+            "peak_vram_mb": None, "memory_status": memory_status,
+            "passed_accuracy_targets": metric["passed_all_targets"],
+            "passed_all_targets": metric["passed_all_targets"] and runtime_passed,
+        }
+        rows.append(row)
+    return case, rows
+
+
+def _summarize(
+    mode: str, created_at: datetime, requested_engine: str, results: list[tuple[dict, list[dict]]],
+    provenance: dict, issue: DatasetIssue | None = None,
+) -> dict:
+    cases = [case for case, _ in results]
+    rows = [row for _, metric_rows in results for row in metric_rows]
+    passed = sum(case["status"] == "passed" for case in cases)
+    rejected = sum(case["status"] == "rejected" for case in cases)
+    processing_failures = sum(case["status"] == "processing_failed" for case in cases)
+    evaluated = len(cases) - rejected - processing_failures
+    engines = sorted({case["engine"] for case in cases if case["engine"]})
+    misses = [
+        {key: row[key] for key in ("case_id", "case_name", "structure_name", "misses")}
+        for row in rows if row["misses"]
+    ]
+    for case in cases:
+        execution_misses = []
+        if case["detail"]:
+            execution_misses.append(case["detail"])
+        if case["runtime_passed"] is False:
+            execution_misses.append(f"Runtime {case['runtime_sec']:.8g}s > target {TARGET_RUNTIME_SEC:g}s")
+        if execution_misses:
+            misses.append({
+                "case_id": case["case_id"], "case_name": case["case_name"],
+                "structure_name": "", "misses": execution_misses,
+            })
+
+    status = "failed"
+    if evaluated:
+        status = "completed" if evaluated == len(cases) else "partial"
+    engine = "unavailable"
+    if engines:
+        engine = engines[0] if len(engines) == 1 else "mixed"
+    return {
+        "created_at": created_at.isoformat().replace("+00:00", "Z"),
+        "mode": mode, "engine": engine,
+        "requested_engine": requested_engine, "status": status, "targets": TARGETS.copy(),
+        "total_cases": len(cases), "discovered_cases": len(cases), "evaluated_cases": evaluated,
+        "rejected_cases": rejected, "processing_failures": processing_failures,
+        "passed_cases": passed, "failed_cases": len(cases) - passed,
+        "overall_pass_rate": round(100 * passed / len(cases), 1) if cases else 0.0,
+        "evaluated_structures": len(rows),
+        "passed_structures": sum(case["passed_structures"] for case in cases),
+        "failed_structures": sum(case["failed_structures"] for case in cases),
+        "undefined_metrics": sum(case["undefined_metrics"] for case in cases),
+        "cases": cases, "rows": rows, "misses_summary": misses, "reproducibility": provenance,
+        "dataset_issue": {"code": issue.code, "detail": str(issue)} if issue is not None else None,
+    }
+
+
+def _run_phantom_case(suite_dir: Path, spec: tuple) -> tuple[dict, list[dict]]:
+    case_id, name, shuffle, tilt, motion_shift = spec
+    case_dir = suite_dir / case_id
+    dcm_dir = case_dir / "dicom"
+    started = time.perf_counter()
+    phantom = generate_sphere_phantom(dcm_dir, **PHANTOM_CONFIG, shuffle_filenames=shuffle, gantry_tilt_deg=tilt)
+    analyze_dicom_series(dcm_dir, case_dir, case_id, synthetic_phantom=True)
+    reference, geometry = correct_volume_geometry(case_dir, isotropic_spacing_mm=1.0)
+    if motion_shift > 0:
+        perturbed, shifts = inject_slice_motion(
+            reference, max_shift_mm=motion_shift, seed=PHANTOM_SEED, calibrated_hu=geometry["calibrated_hu"],
+        )
+        corrected, _ = correct_slice_motion(
+            perturbed, known_initial_shifts_mm=shifts, calibrated_hu=geometry["calibrated_hu"],
+        )
+        sitk.WriteImage(corrected, str(case_dir / "volume_corrected.nii.gz"))
+
+    report = run_segmentation(case_dir, engine="phantom_threshold")
+    compute_structure_analytics(case_dir, generate_structure_meshes(case_dir))
+    elapsed = time.perf_counter() - started
+
+    prediction = sitk.ReadImage(str(case_dir / "labels.nii.gz"))
+    definition = phantom["ground_truth"]
+    truth = _build_analytical_sphere_image(reference, definition["center_xyz_mm"], definition["radius_mm"])
+    return _score_case(
+        case_id, name, compute_segmentation_metrics(prediction, truth, {1: "phantom_sphere"}),
+        requested_engine="phantom_threshold", engine=report.segmentation.model_used,
+        device=report.segmentation.device_used, elapsed=elapsed, spacing=list(reference.GetSpacing()),
+        resampled=False,
     )
-    return summary
+
+
+def run_phantom_benchmark(output_base_dir: Path | None = None, save_in_workspace: bool = True) -> dict:
+    """Run all three fixed synthetic fixtures, optionally returning only an in-memory summary."""
+    created_at = utc_now()
+    results = []
+    with TemporaryDirectory(prefix="slicem-phantom-") as scratch:
+        for spec in PHANTOM_CASES:
+            try:
+                results.append(_run_phantom_case(Path(scratch), spec))
+            except (OSError, RuntimeError, ValueError) as exc:
+                logger.warning("Phantom pipeline failed (%s).", type(exc).__name__)
+                results.append((_failed_case(
+                    spec[0], spec[1], "processing_failed", "phantom_processing_failed",
+                    "The synthetic reconstruction or scoring pipeline failed.",
+                ), []))
+    provenance = _provenance("wall time for phantom generation, geometry, motion, segmentation, meshing and analytics")
+    provenance["phantom"] = {
+        **{key: list(value) if isinstance(value, tuple) else value for key, value in PHANTOM_CONFIG.items()},
+        "seed": PHANTOM_SEED, "output_spacing_mm": 1.0,
+        "cases": [
+            {"case_id": case_id, "gantry_tilt_deg": tilt, "motion_shift_mm": shift, "shuffle_filenames": shuffle}
+            for case_id, _, shuffle, tilt, shift in PHANTOM_CASES
+        ],
+    }
+    summary = _summarize("phantom", created_at, "phantom_threshold", results, provenance)
+    return publish_summary(summary, created_at, output_base_dir, save_in_workspace)
+
+
+def _run_dataset_case(
+    case: DatasetCase, case_dir: Path, requested: str, options: DatasetOptions, created_at: datetime
+) -> tuple[dict, list[dict]]:
+    if case.issue:
+        raise case.issue
+    truth, resampled, spacing = initialize_case(case, case_dir, options, created_at)
+    started = time.perf_counter()
+    try:
+        plan = prepare_segmentation(case_dir, engine=requested)
+    except SegmentationRequestError as exc:
+        raise DatasetIssue("unsupported_dataset", str(exc)) from exc
+    if plan.model_task:
+        _, model_classes = plan.model_task
+        if not options.label_map:
+            raise DatasetIssue("missing_class_map", "Model benchmarking requires an explicit ground-truth class map.")
+        if any(model_classes.get(label) != name for label, name in options.label_map.items()):
+            raise DatasetIssue("incompatible_class_map", "The ground-truth class map disagrees with the selected model task.")
+    report = execute_segmentation(plan)
+    elapsed = time.perf_counter() - started
+
+    prediction = sitk.ReadImage(str(case_dir / "labels.nii.gz"))
+    metrics = compute_segmentation_metrics(prediction, truth, options.label_map)
+    return _score_case(
+        case.case_id, case.case_id, metrics, requested_engine=requested, engine=report.segmentation.model_used,
+        device=report.segmentation.device_used, elapsed=elapsed, spacing=spacing, resampled=resampled,
+    )
 
 
 def run_dataset_benchmark(
     dataset_dir: Path,
     engine: str = "totalsegmentator_fast",
-    output_base_dir: Optional[Path] = None,
-) -> Dict[str, Any]:
-    """Execute benchmark against a directory of paired medical imaging cases.
+    output_base_dir: Path | None = None,
+    *,
+    options: DatasetOptions | None = None,
+    save_in_workspace: bool = True,
+) -> dict:
+    """Evaluate explicitly paired, read-only NIfTI sources using temporary case copies."""
+    options = options if options is not None else DatasetOptions()
+    created_at = utc_now()
+    cases, dataset_issue = discover_dataset(Path(dataset_dir))
+    results = []
+    with TemporaryDirectory(prefix="slicem-dataset-") as scratch:
+        for case in cases:
+            case_dir = Path(scratch) / case.case_id
+            case_dir.mkdir()
+            try:
+                results.append(_run_dataset_case(case, case_dir, engine, options, created_at))
+            except DatasetIssue as exc:
+                results.append((_failed_case(case.case_id, case.case_id, "rejected", exc.code, str(exc)), []))
+            except SegmentationResultError as exc:
+                results.append((_failed_case(
+                    case.case_id, case.case_id, "processing_failed", "segmentation_failed", str(exc),
+                ), []))
+            except (OSError, RuntimeError, ValueError) as exc:
+                logger.warning("Dataset pipeline failed (%s).", type(exc).__name__)
+                results.append((_failed_case(
+                    case.case_id, case.case_id, "processing_failed", "processing_failed",
+                    "The case could not be segmented or scored.",
+                ), []))
 
-    Accepts folders structured as:
-      dataset_dir / case_subfolder / (image.nii.gz & gt.nii.gz)
-      or paired files: {case_id}_image.nii.gz & {case_id}_gt.nii.gz
-    """
-    benchmarks_dir = (output_base_dir or WORKSPACE_DIR) / "benchmarks"
-    benchmarks_dir.mkdir(parents=True, exist_ok=True)
-
-    timestamp_str = datetime.utcnow().strftime("%Y%m%d-%H%M%S")
-    run_id = f"BENCH-{engine.upper()}-{timestamp_str}"
-    run_dir = benchmarks_dir / run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
-
-    # Scan for paired cases
-    cases: List[Dict[str, Any]] = []
-    if dataset_dir.is_dir():
-        for item in sorted(dataset_dir.iterdir()):
-            if item.is_dir():
-                img = None
-                gt = None
-                for candidate in ["image.nii.gz", "volume.nii.gz", "img.nii.gz"]:
-                    if (item / candidate).exists():
-                        img = item / candidate
-                        break
-                for candidate in ["gt.nii.gz", "label.nii.gz", "labels.nii.gz", "seg.nii.gz"]:
-                    if (item / candidate).exists():
-                        gt = item / candidate
-                        break
-                if img and gt:
-                    cases.append({"case_id": item.name, "image_path": img, "gt_path": gt})
-
-    all_rows: List[Dict[str, Any]] = []
-    misses_summary: List[Dict[str, Any]] = []
-
-    for c in cases:
-        case_id = c["case_id"]
-        img_path = c["image_path"]
-        gt_path = c["gt_path"]
-
-        with tempfile.TemporaryDirectory() as c_tmp:
-            case_dir = Path(c_tmp)
-            # Copy image as volume_corrected.nii.gz
-            dest_vol = case_dir / "volume_corrected.nii.gz"
-            sitk.WriteImage(sitk.ReadImage(str(img_path)), str(dest_vol))
-
-            t0 = time.perf_counter()
-            seg_report = run_segmentation(case_dir, engine=engine)  # type: ignore
-            t_elapsed = round(time.perf_counter() - t0, 3)
-            peak_vram = get_peak_memory_mb()
-
-            pred_labels_path = case_dir / "labels.nii.gz"
-            if not pred_labels_path.exists():
-                logger.error("Segmentation failed to produce labels.nii.gz for %s", case_id)
-                continue
-
-            pred_img = sitk.ReadImage(str(pred_labels_path))
-            gt_img = sitk.ReadImage(str(gt_path))
-
-            metrics = compute_segmentation_metrics(pred_img, gt_img)
-            for m in metrics:
-                row_misses = list(m["misses"])
-                if t_elapsed > TARGET_RUNTIME_SEC:
-                    row_misses.append(f"Runtime {t_elapsed:.1f}s > target {TARGET_RUNTIME_SEC}s")
-
-                row_passed = m["passed_all_targets"] and (t_elapsed <= TARGET_RUNTIME_SEC)
-                row_entry = {
-                    "case_id": case_id,
-                    "case_name": case_id,
-                    "structure_name": m["name"],
-                    "engine": engine,
-                    "dice": m["dice"],
-                    "msd_mm": m["msd_mm"],
-                    "hd95_mm": m["hd95_mm"],
-                    "vol_err_pct": m["vol_err_pct"],
-                    "vol_gt_mm3": m["vol_gt_mm3"],
-                    "vol_pred_mm3": m["vol_pred_mm3"],
-                    "runtime_sec": t_elapsed,
-                    "peak_vram_mb": peak_vram,
-                    "passed_all_targets": row_passed,
-                    "misses": row_misses,
-                }
-                all_rows.append(row_entry)
-                if row_misses:
-                    misses_summary.append({
-                        "case_id": case_id,
-                        "case_name": case_id,
-                        "structure_name": m["name"],
-                        "misses": row_misses,
-                    })
-
-    passed_count = sum(1 for r in all_rows if r["passed_all_targets"])
-    pass_rate_pct = round(100.0 * passed_count / len(all_rows), 1) if all_rows else 0.0
-
-    summary = {
-        "run_id": run_id,
-        "created_at": datetime.utcnow().isoformat() + "Z",
-        "mode": "dataset",
-        "engine": engine,
-        "targets": {
-            "target_dice": TARGET_DICE,
-            "target_msd_mm": TARGET_MSD_MM,
-            "target_hd95_mm": TARGET_HD95_MM,
-            "target_vol_err_pct": TARGET_VOL_ERR_PCT,
-            "target_runtime_sec": TARGET_RUNTIME_SEC,
-        },
-        "total_cases": len(cases),
-        "passed_cases": passed_count,
-        "overall_pass_rate": pass_rate_pct,
-        "rows": all_rows,
-        "misses_summary": misses_summary,
+    provenance = _provenance("segmentation wall time from preflight through label publication")
+    provenance["dataset"] = {
+        "modality": options.modality, "intensity_unit": options.intensity_unit,
+        "allow_gt_resampling": options.allow_gt_resampling, "explicit_class_map": options.label_map is not None,
     }
-
-    summary_file = run_dir / "summary.json"
-    with open(summary_file, "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2)
-
-    csv_file = run_dir / "results.csv"
-    with open(csv_file, "w", newline="", encoding="utf-8") as f:
-        if all_rows:
-            writer = csv.DictWriter(f, fieldnames=list(all_rows[0].keys()))
-            writer.writeheader()
-            for r in all_rows:
-                r_c = dict(r)
-                r_c["misses"] = "; ".join(r_c["misses"])
-                writer.writerow(r_c)
-
-    return summary
+    summary = _summarize("dataset", created_at, engine, results, provenance, dataset_issue)
+    return publish_summary(summary, created_at, output_base_dir, save_in_workspace)
 
 
 def main() -> None:
-    """CLI entry point for running benchmarks."""
-    parser = argparse.ArgumentParser(description="SliceM Validation & Benchmark Suite")
-    parser.add_argument(
-        "--mode",
-        choices=["phantom", "dataset"],
-        default="phantom",
-        help="Benchmark mode: 'phantom' (3 synthetic cases) or 'dataset' (clinical dataset)",
-    )
-    parser.add_argument(
-        "--dataset-dir",
-        type=Path,
-        default=None,
-        help="Directory containing paired clinical cases (required if --mode dataset)",
-    )
-    parser.add_argument(
-        "--engine",
-        choices=["totalsegmentator_fast", "totalsegmentator_full", "nnunet_custom", "phantom_threshold", "intensity_otsu"],
-        default="phantom_threshold",
-        help="Segmentation engine to evaluate",
-    )
-
+    parser = argparse.ArgumentParser(description="SliceM validation and benchmark suite")
+    parser.add_argument("--mode", choices=["phantom", "dataset"], default="phantom")
+    parser.add_argument("--dataset-dir", type=Path, help="Directory of paired NIfTI cases (dataset mode)")
+    parser.add_argument("--engine", choices=sorted(MODEL_ENGINES | THRESHOLD_ENGINES | {"nnunet_custom"}),
+                        default="phantom_threshold")
+    parser.add_argument("--output-dir", type=Path, help="Explicit directory in which to create benchmarks/")
+    parser.add_argument("--no-save", action="store_true", help="Use in-memory results unless --output-dir is supplied")
+    parser.add_argument("--modality", default="UNKNOWN", help="Verified dataset modality")
+    parser.add_argument("--intensity-unit", choices=["generic", "HU"], default="generic",
+                        help="Use HU only if the source CT voxels are already verified to be in HU")
+    parser.add_argument("--class-map", type=Path, help="JSON object mapping ground-truth IDs to class names")
+    parser.add_argument("--allow-gt-resampling", action="store_true",
+                        help="Assert paired images share one patient frame and permit nearest-neighbor alignment")
     args = parser.parse_args()
 
     if args.mode == "phantom":
-        print("Running SliceM Synthetic Phantom Benchmark Suite (3 Cases)...")
-        summary = run_phantom_benchmark()
-        print(f"\n================ BENCHMARK RESULT: {summary['run_id']} ================")
-        print(f"Overall Pass Rate: {summary['overall_pass_rate']}% ({summary['passed_cases']}/{summary['total_cases']} cases passed)")
-        print("\nResults Summary:")
-        for r in summary["rows"]:
-            status_str = "PASS" if r["passed_all_targets"] else "MISS"
-            print(
-                f"  [{status_str}] {r['case_name']} ({r['structure_name']}): "
-                f"Dice={r['dice']:.4f}, MSD={r['msd_mm']}, HD95={r['hd95_mm']}, "
-                f"VolErr={r['vol_err_pct']}%, Runtime={r['runtime_sec']}s"
-            )
-            if r["misses"]:
-                for miss in r["misses"]:
-                    print(f"      -> {miss}")
+        summary = run_phantom_benchmark(args.output_dir, save_in_workspace=not args.no_save)
     else:
-        if not args.dataset_dir or not args.dataset_dir.exists():
-            print(f"Error: --dataset-dir {args.dataset_dir} does not exist.")
-            return
-        print(f"Running Dataset Benchmark on {args.dataset_dir} with engine={args.engine}...")
-        summary = run_dataset_benchmark(args.dataset_dir, engine=args.engine)
-        print(f"Completed run {summary['run_id']} with {summary['overall_pass_rate']}% pass rate.")
+        if args.dataset_dir is None:
+            parser.error("dataset mode requires --dataset-dir")
+        try:
+            labels = None
+            if args.class_map is not None:
+                raw_labels = json.loads(args.class_map.read_text(encoding="utf-8"))
+                if not isinstance(raw_labels, dict):
+                    raise ValueError("Expected a class map object")
+                labels = {int(key): name for key, name in raw_labels.items()}
+                if len(labels) != len(raw_labels) or any(str(int(key)) != key for key in raw_labels):
+                    raise ValueError("Invalid or duplicated class ID")
+            options = DatasetOptions(args.modality, args.intensity_unit, labels, args.allow_gt_resampling)
+        except (OSError, TypeError, ValueError):
+            parser.error("invalid dataset modality, calibration or class-map declaration")
+        summary = run_dataset_benchmark(
+            args.dataset_dir, args.engine, args.output_dir, options=options, save_in_workspace=not args.no_save,
+        )
+    print(json.dumps(summary, indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 CaseStatus = Literal["pending", "running", "pass", "warn", "fail"]
 StageStatus = Literal["PASS", "WARN", "FAIL", "PENDING"]
 ScanModality = str
+IntensityUnit = Literal["HU", "generic"]
 
 
 class ScanReport(BaseModel):
@@ -13,7 +14,10 @@ class ScanReport(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    modality: ScanModality = Field(..., description="Modality of the scan (CT, MRI, PT, NM, DX, CR, UNKNOWN, etc.)")
+    modality: ScanModality = Field(default="UNKNOWN", description="Modality of the scan")
+    intensity_unit: Optional[IntensityUnit] = Field(
+        default=None, description="HU when supported by DICOM calibration, generic otherwise; null for legacy cases"
+    )
     slice_count: int = Field(..., ge=0, description="Total number of 2D slices in the volume")
     rows: int = Field(..., ge=0, description="Matrix height in pixels")
     cols: int = Field(..., ge=0, description="Matrix width in pixels")
@@ -97,6 +101,8 @@ class SegmentationReport(BaseModel):
         default=None,
         description="Identifier of segmentation model/checkpoint used",
     )
+    task: Optional[str] = Field(default=None, description="TotalSegmentator task actually used")
+    requested_engine: Optional[str] = Field(default=None, description="Requested engine when automatic fallback was used")
     runtime_sec: Optional[float] = Field(
         default=None,
         ge=0.0,
@@ -131,7 +137,8 @@ class StructureReport(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: int = Field(..., description="Integer label identifier")
-    name: str = Field(..., description="Clinical anatomical structure name")
+    name: str = Field(..., description="Stable structure identifier used in mesh paths and APIs")
+    display_name: Optional[str] = Field(default=None, description="Scientific display label when different from the identifier")
     color: Optional[str] = Field(
         default=None,
         description="Canonical hex color code for visualization and rendering (e.g. #38BDF8)",
@@ -143,7 +150,7 @@ class StructureReport(BaseModel):
         ge=0.0,
         description="Estimated mean cortical/wall thickness in millimeters",
     )
-    intensity_mean: float = Field(..., description="Mean voxel intensity (HU for CT, signal for MRI)")
+    intensity_mean: float = Field(..., description="Mean voxel intensity in the scan intensity unit")
     intensity_std: float = Field(..., ge=0.0, description="Standard deviation of voxel intensity")
     watertight: bool = Field(..., description="Whether the extracted surface boundary is watertight (2-manifold closed)")
     manifold: bool = Field(..., description="Whether mesh passes manifold topology tests")

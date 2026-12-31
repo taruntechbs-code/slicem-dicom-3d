@@ -24,7 +24,7 @@ from PIL import Image, ImageDraw
 import scipy.ndimage
 import SimpleITK as sitk
 
-from app.core.geometry import normalize_modality
+from app.core.segmentation_policy import THRESHOLD_ENGINES, has_hu_units, threshold_display_name
 from app.models.schemas import CaseReport
 
 logger = logging.getLogger("slicem.reporting")
@@ -198,7 +198,7 @@ def _humanize_engine_name(engine: Optional[str]) -> str:
     if not engine or engine == "None":
         return "None"
     mapping = {
-        "ct_bone_threshold": "CT Bone Threshold (> 300 HU)",
+        "ct_bone_threshold": "CT Density Threshold",
         "phantom_threshold": "Phantom Threshold",
         "totalsegmentator_fast": "TotalSegmentator (Fast)",
         "totalsegmentator_full": "TotalSegmentator (Full)",
@@ -745,7 +745,8 @@ def generate_case_pdf(case_dir: Path) -> bytes:
     pdf.set_xy(MARGIN, curr_y)
     pdf.set_text_color(*C_TEXT)
     pdf.set_font("Helvetica", "B", 8.0)
-    pdf.cell(100.0, 4.0, "Reconstructed Anatomical Structures")
+    threshold_engine = report.segmentation.model_used in THRESHOLD_ENGINES
+    pdf.cell(100.0, 4.0, "Threshold-Segmented Regions" if threshold_engine else "Reconstructed Anatomical Structures")
 
     pdf.set_xy(MARGIN + 100.0, curr_y)
     pdf.set_text_color(*C_MUTED)
@@ -754,8 +755,8 @@ def generate_case_pdf(case_dir: Path) -> bytes:
     curr_y += 4.5
 
     # Columns (Total: 182.0 mm)
-    is_ct = normalize_modality(report.scan.modality) == "CT"
-    intensity_header = "Intensity (HU)" if is_ct else "Intensity"
+    calibrated_hu = has_hu_units(case_dir, report)
+    intensity_header = "Intensity (HU)" if calibrated_hu else "Intensity"
     cols = [
         ("Structure", 42.0, "L"),
         ("Mesh Vol (cm3)*", 24.0, "R"),
@@ -797,13 +798,17 @@ def generate_case_pdf(case_dir: Path) -> bytes:
 
             vol_cm3 = st.volume_mm3 / 1000.0
             thk_str = f"{st.mean_thickness_mm:.2f}" if st.mean_thickness_mm is not None else "N/A"
-            hu_str = f"{st.intensity_mean:.0f} +/- {st.intensity_std:.0f}"
+            intensity_str = f"{st.intensity_mean:.0f} +/- {st.intensity_std:.0f}"
             wt_str = "YES" if st.watertight else "NO"
             man_str = "YES" if st.manifold else "NO"
 
             pdf.set_font("Helvetica", "B", 6.8)
             pdf.set_text_color(*C_TEXT)
-            struct_label = fit_text(pdf, f" {_humanize_structure_name(st.name)}", 42.0, margin=1.5)
+            threshold_name = threshold_display_name(st.name, calibrated_hu) if threshold_engine else None
+            label = clean_pdf_text(threshold_name or st.display_name or _humanize_structure_name(st.name))
+            if threshold_name and pdf.get_string_width(label) > 40.5:
+                pdf.set_font_size(6.8 * 40.4 / pdf.get_string_width(label))
+            struct_label = fit_text(pdf, label, 42.0, margin=1.5)
             pdf.cell(42.0, 4.6, struct_label, border="B", align="L")
 
             pdf.set_font("Helvetica", "", 6.8)
@@ -816,8 +821,8 @@ def generate_case_pdf(case_dir: Path) -> bytes:
             thk_fit = fit_text(pdf, f"{thk_str} ", 26.0, margin=1.5)
             pdf.cell(26.0, 4.6, thk_fit, border="B", align="R")
 
-            hu_fit = fit_text(pdf, f"{hu_str} ", 26.0, margin=1.5)
-            pdf.cell(26.0, 4.6, hu_fit, border="B", align="R")
+            intensity_fit = fit_text(pdf, f"{intensity_str} ", 26.0, margin=1.5)
+            pdf.cell(26.0, 4.6, intensity_fit, border="B", align="R")
 
             # Watertight badge
             if st.watertight:

@@ -5,7 +5,6 @@ import io
 import json
 import logging
 from pathlib import Path
-import re
 import shutil
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -15,30 +14,61 @@ import zipfile
 from fastapi import APIRouter, BackgroundTasks, File, HTTPException, Query, Response, UploadFile, status
 import numpy as np
 from PIL import Image
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 import SimpleITK as sitk
 
 from app import config
 from app.core.analytics import compute_structure_analytics
 from app.core.geometry import (
+    DicomIngestionError,
     analyze_dicom_series,
     correct_volume_geometry,
     is_ignored_dicom_candidate,
-    normalize_modality,
 )
 from app.core.mesh import generate_structure_meshes
 from app.core.motion import correct_slice_motion, inject_slice_motion
 from app.core.phantoms import generate_sphere_phantom
 from app.core.segment import (
     DEFAULT_STRUCTURE_COLORS,
+    SegmentationPlan,
+    execute_segmentation,
     get_canonical_structure_color,
+    prepare_segmentation,
     run_segmentation,
 )
+from app.core.segmentation_policy import (
+    THRESHOLD_ENGINES,
+    SegmentationRequestError,
+    SegmentationResultError,
+    resolve_acquisition,
+    threshold_display_name,
+)
 from app.models.schemas import CaseReport, HealthResponse
+from app.validation.benchmark_storage import RUN_ID, benchmark_directory, read_summary
 
 logger = logging.getLogger("slicem.api")
 
 router = APIRouter(tags=["cases"])
+
+
+def _present_case_report(case_dir: Path, report: CaseReport) -> CaseReport:
+    """Apply unit and naming policy to legacy reports in memory."""
+    calibrated_hu = False
+    if report.geometry.status != "FAIL":
+        try:
+            acquisition = resolve_acquisition(case_dir, report)
+        except SegmentationRequestError:
+            report.scan.intensity_unit = "generic"
+        else:
+            report.scan.modality = acquisition.modality
+            report.scan.intensity_unit = acquisition.intensity_unit
+            calibrated_hu = acquisition.calibrated_hu
+    for structure in report.structures:
+        if report.segmentation.model_used in THRESHOLD_ENGINES:
+            structure.display_name = threshold_display_name(structure.name, calibrated_hu)
+        if not calibrated_hu:
+            structure.tissue_composition = None
+    return report
 
 
 class PhantomGenerateRequest(BaseModel):
@@ -66,6 +96,8 @@ class CorrectionRequest(BaseModel):
 
 class SegmentRequest(BaseModel):
     """Request payload for Stop 4 anatomical segmentation."""
+
+    model_config = ConfigDict(extra="forbid")
 
     engine: str = Field(default="phantom_threshold", description="Segmentation engine name (phantom_threshold, ct_bone_threshold, totalsegmentator_fast, totalsegmentator_full, nnunet_custom, intensity_otsu)")
     roi_subset: Optional[List[str]] = Field(default=None, description="Optional ROI structure subset")
@@ -98,20 +130,7 @@ def list_cases() -> List[CaseReport]:
                 try:
                     with open(report_file, "r", encoding="utf-8") as f:
                         data = json.load(f)
-                    case_report = CaseReport.model_validate(data)
-                    # Normalize modality and check geometry_meta.json if UNKNOWN
-                    norm_mod = normalize_modality(case_report.scan.modality)
-                    if norm_mod == "UNKNOWN":
-                        geom_meta_file = item / "geometry_meta.json"
-                        if geom_meta_file.is_file():
-                            try:
-                                g_data = json.loads(geom_meta_file.read_text())
-                                if g_data.get("modality"):
-                                    norm_mod = normalize_modality(g_data["modality"])
-                            except Exception:
-                                pass
-                    case_report.scan.modality = norm_mod
-                    valid_cases.append(case_report)
+                    valid_cases.append(_present_case_report(item, CaseReport.model_validate(data)))
                 except Exception:
                     # Ignore invalid/corrupt case directories during scanning
                     continue
@@ -150,6 +169,7 @@ def create_phantom_case(req: PhantomGenerateRequest) -> CaseReport:
         dicom_dir=raw_dicom_dir,
         case_dir=case_dir,
         case_id=case_id,
+        synthetic_phantom=True,
     )
 
     return report
@@ -167,26 +187,26 @@ async def upload_dicom_series(files: List[UploadFile] = File(...)) -> CaseReport
     raw_dicom_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        for uploaded in files:
+        for upload_index, uploaded in enumerate(files):
             filename = uploaded.filename or "unknown.dcm"
             content = await uploaded.read()
+            upload_dir = raw_dicom_dir / str(upload_index)
 
             if filename.lower().endswith(".zip"):
                 with zipfile.ZipFile(io.BytesIO(content)) as z:
-                    for member in z.namelist():
-                        if is_ignored_dicom_candidate(member):
+                    for member_index, member in enumerate(z.infolist()):
+                        if member.is_dir() or is_ignored_dicom_candidate(member.filename):
                             continue
-                        p = Path(member)
-                        target_path = raw_dicom_dir / p.name
-                        with z.open(member) as source, open(target_path, "wb") as dest:
+                        # Preserve every candidate, even when archive members share a basename.
+                        target_path = upload_dir / str(member_index) / Path(member.filename).name
+                        target_path.parent.mkdir(parents=True, exist_ok=True)
+                        with z.open(member) as source, target_path.open("wb") as dest:
                             shutil.copyfileobj(source, dest)
             else:
                 if is_ignored_dicom_candidate(filename):
                     continue
-                p = Path(filename)
-                dest_path = raw_dicom_dir / p.name
-                with open(dest_path, "wb") as f:
-                    f.write(content)
+                upload_dir.mkdir()
+                (upload_dir / Path(filename).name).write_bytes(content)
 
         report = analyze_dicom_series(
             dicom_dir=raw_dicom_dir,
@@ -196,10 +216,21 @@ async def upload_dicom_series(files: List[UploadFile] = File(...)) -> CaseReport
         return report
 
     except Exception as exc:
+        logger.debug("DICOM upload could not be staged or processed (%s)", type(exc).__name__)
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Failed to process uploaded DICOM series: {exc}",
+            detail="Could not read or process the uploaded DICOM files. Check that the files and ZIP archive are readable.",
         ) from exc
+
+
+def _require_accepted_ingestion(case_id: str) -> CaseReport:
+    report = _read_case_report(case_id)
+    if report.geometry.status == "FAIL":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="DICOM ingestion failed for this case. Review its geometry warnings and upload a valid series.",
+        )
+    return report
 
 
 @router.post("/cases/{case_id}/correct", response_model=CaseReport)
@@ -209,21 +240,8 @@ def run_correction(case_id: str, req: CorrectionRequest) -> CaseReport:
     workspace = config.WORKSPACE_DIR
     case_dir = workspace / case_id
 
-    if not case_dir.is_dir():
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Case '{case_id}' not found in workspace",
-        )
-
+    case_report = _require_accepted_ingestion(case_id)
     report_file = case_dir / "report.json"
-    if not report_file.is_file():
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Case report for '{case_id}' not found",
-        )
-
-    with open(report_file, "r", encoding="utf-8") as f:
-        case_report = CaseReport.model_validate(json.load(f))
 
     # 1. Tilt Deskew & Isotropic Resampling
     try:
@@ -231,6 +249,8 @@ def run_correction(case_id: str, req: CorrectionRequest) -> CaseReport:
             case_dir=case_dir,
             isotropic_spacing_mm=req.isotropic_spacing_mm,
         )
+    except DicomIngestionError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -245,6 +265,7 @@ def run_correction(case_id: str, req: CorrectionRequest) -> CaseReport:
         target_img, known_shifts = inject_slice_motion(
             img=iso_img,
             max_shift_mm=req.simulate_motion_mm,
+            calibrated_hu=geom_corr_meta["calibrated_hu"],
         )
 
     # 3. Slice-by-slice Motion Registration
@@ -253,6 +274,7 @@ def run_correction(case_id: str, req: CorrectionRequest) -> CaseReport:
             img=target_img,
             known_initial_shifts_mm=known_shifts,
             case_dir=case_dir,
+            calibrated_hu=geom_corr_meta["calibrated_hu"],
         )
     else:
         # If motion correction is disabled, save isotropic image directly as volume_corrected
@@ -298,6 +320,10 @@ def run_correction(case_id: str, req: CorrectionRequest) -> CaseReport:
 @router.get("/cases/{case_id}/report", response_model=CaseReport)
 def get_case(case_id: str) -> CaseReport:
     """Fetch an individual case report by ID."""
+    return _present_case_report(config.WORKSPACE_DIR / case_id, _read_case_report(case_id))
+
+
+def _read_case_report(case_id: str) -> CaseReport:
     workspace = config.WORKSPACE_DIR
     config.ensure_workspace()
     report_file = workspace / case_id / "report.json"
@@ -312,10 +338,10 @@ def get_case(case_id: str) -> CaseReport:
         with open(report_file, "r", encoding="utf-8") as f:
             data = json.load(f)
         return CaseReport.model_validate(data)
-    except Exception as exc:
+    except (OSError, ValueError) as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Failed to parse report for case '{case_id}': {exc}",
+            detail="Persisted case report is invalid.",
         ) from exc
 
 
@@ -507,6 +533,7 @@ def _run_segment_task(
     engine: str,
     roi_subset: Optional[List[str]],
     task: Optional[str] = None,
+    plan: Optional[SegmentationPlan] = None,
 ) -> None:
     """Background worker for asynchronous anatomical segmentation."""
     def callback(pct: int, msg: str) -> None:
@@ -514,11 +541,17 @@ def _run_segment_task(
 
     try:
         _update_segment_job(case_dir, "running", 5, "Starting segmentation background task...")
-        run_segmentation(case_dir, engine=engine, roi_subset=roi_subset, job_callback=callback, task=task)
+        if plan is None:
+            run_segmentation(case_dir, engine=engine, roi_subset=roi_subset, job_callback=callback, task=task)
+        else:
+            execute_segmentation(plan, callback)
         _update_segment_job(case_dir, "completed", 100, "Segmentation completed successfully.")
+    except (SegmentationRequestError, SegmentationResultError) as exc:
+        _update_segment_job(case_dir, "failed", 100, str(exc), error=str(exc))
     except Exception as exc:
-        logger.exception("Segmentation task failed for %s: %s", case_dir.name, exc)
-        _update_segment_job(case_dir, "failed", 100, f"Segmentation error: {exc}", error=str(exc))
+        logger.error("Unexpected segmentation task failure (%s).", type(exc).__name__)
+        message = "Segmentation failed unexpectedly."
+        _update_segment_job(case_dir, "failed", 100, message, error=message)
 
 
 @router.post("/cases/{case_id}/segment")
@@ -536,30 +569,34 @@ def start_segmentation(
     workspace = config.WORKSPACE_DIR
     case_dir = workspace / case_id
 
-    if not case_dir.is_dir():
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Case '{case_id}' not found",
-        )
-
+    report = _require_accepted_ingestion(case_id)
+    try:
+        plan = prepare_segmentation(case_dir, req.engine, req.roi_subset, req.task, report=report)
+    except SegmentationRequestError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     is_sync = req.sync if sync is None else sync
 
     if is_sync:
         _update_segment_job(case_dir, "running", 5, "Starting synchronous segmentation...")
         try:
-            report = run_segmentation(case_dir, engine=req.engine, roi_subset=req.roi_subset, task=req.task)
+            report = execute_segmentation(plan)
             _update_segment_job(case_dir, "completed", 100, "Segmentation completed successfully.")
             return report
+        except (SegmentationRequestError, SegmentationResultError) as exc:
+            _update_segment_job(case_dir, "failed", 100, str(exc), error=str(exc))
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
         except Exception as exc:
-            _update_segment_job(case_dir, "failed", 100, f"Segmentation failed: {exc}", error=str(exc))
+            logger.error("Unexpected segmentation failure (%s).", type(exc).__name__)
+            message = "Segmentation failed unexpectedly."
+            _update_segment_job(case_dir, "failed", 100, message, error=message)
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Segmentation failed: {exc}",
+                detail=message,
             ) from exc
 
     # Async background task execution
     _update_segment_job(case_dir, "queued", 0, "Segmentation queued.")
-    background_tasks.add_task(_run_segment_task, case_dir, req.engine, req.roi_subset, req.task)
+    background_tasks.add_task(_run_segment_task, case_dir, req.engine, req.roi_subset, req.task, plan)
     return {
         "case_id": case_id,
         "job_status": _get_segment_job(case_dir),
@@ -773,12 +810,7 @@ def generate_meshes(
     workspace = config.WORKSPACE_DIR
     case_dir = workspace / case_id
 
-    if not case_dir.is_dir():
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Case '{case_id}' not found",
-        )
-
+    _require_accepted_ingestion(case_id)
     labels_file = case_dir / "labels.nii.gz"
     if not labels_file.is_file():
         raise HTTPException(
@@ -823,6 +855,7 @@ def get_mesh_file(case_id: str, filename: str) -> Response:
             detail=f"Mesh file '{filename}' not found for case '{case_id}'",
         )
 
+    _require_accepted_ingestion(case_id)
     ext = target_file.suffix.lower()
     media_types = {
         ".glb": "model/gltf-binary",
@@ -844,18 +877,11 @@ def export_case_bundle(case_id: str) -> Response:
     workspace = config.WORKSPACE_DIR
     case_dir = workspace / case_id
 
-    if not case_dir.is_dir():
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Case '{case_id}' not found",
-        )
-
+    report = _present_case_report(case_dir, _require_accepted_ingestion(case_id))
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         # 1. report.json
-        rep = case_dir / "report.json"
-        if rep.is_file():
-            zf.write(rep, arcname=f"{case_id}/report.json")
+        zf.writestr(f"{case_id}/report.json", report.model_dump_json(indent=2))
 
         # 2. labels.nii.gz & labels_meta.json
         lbl = case_dir / "labels.nii.gz"
@@ -888,63 +914,41 @@ def export_case_bundle(case_id: str) -> Response:
 @router.get("/benchmarks")
 def list_benchmarks() -> List[Dict[str, Any]]:
     """List all saved benchmark runs in the workspace with metadata and pass rates."""
-    workspace = config.WORKSPACE_DIR
-    benchmarks_dir = workspace / "benchmarks"
+    benchmarks_dir = benchmark_directory()
 
     if not benchmarks_dir.is_dir():
         return []
 
     results: List[Dict[str, Any]] = []
-    for item in sorted(benchmarks_dir.iterdir(), reverse=True):
-        if item.is_dir():
-            summary_path = item / "summary.json"
-            if summary_path.is_file():
-                try:
-                    with open(summary_path, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                    results.append({
-                        "run_id": data.get("run_id", item.name),
-                        "created_at": data.get("created_at"),
-                        "mode": data.get("mode", "unknown"),
-                        "engine": data.get("engine", "unknown"),
-                        "overall_pass_rate": data.get("overall_pass_rate", 0.0),
-                        "total_cases": data.get("total_cases", 0),
-                        "passed_cases": data.get("passed_cases", 0),
-                        "misses_count": len(data.get("misses_summary", [])),
-                    })
-                except Exception:
-                    continue
-
-    return results
+    for item in benchmarks_dir.iterdir():
+        data = read_summary(item)
+        if data is not None:
+            results.append({
+                **{key: data[key] for key in (
+                    "run_id", "created_at", "mode", "engine", "overall_pass_rate", "total_cases", "passed_cases",
+                )},
+                "misses_count": len(data["misses_summary"]),
+                **({"status": data["status"]} if "status" in data else {}),
+            })
+    return sorted(results, key=lambda item: (item["created_at"], item["run_id"]), reverse=True)
 
 
 @router.get("/benchmarks/{run_id}")
 def get_benchmark(run_id: str) -> Dict[str, Any]:
     """Retrieve full summary.json payload for a specific benchmark run."""
-    if not re.match(r"^[a-zA-Z0-9_\-]+$", run_id):
+    if not RUN_ID.fullmatch(run_id):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid run_id format",
         )
 
-    workspace = config.WORKSPACE_DIR.resolve()
-    run_dir = (workspace / "benchmarks" / run_id).resolve()
-
-    if not run_dir.is_dir() or workspace not in run_dir.parents:
+    summary = read_summary(benchmark_directory() / run_id)
+    if summary is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Benchmark '{run_id}' not found",
+            detail="Completed benchmark summary not found.",
         )
-
-    summary_path = run_dir / "summary.json"
-    if not summary_path.is_file():
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Summary for benchmark '{run_id}' not found",
-        )
-
-    with open(summary_path, "r", encoding="utf-8") as f:
-        return json.load(f)
+    return summary
 
 
 @router.post("/benchmarks/run-phantom")
@@ -955,10 +959,11 @@ def trigger_phantom_benchmark() -> Dict[str, Any]:
     try:
         summary = run_phantom_benchmark()
         return summary
-    except Exception as exc:
+    except (OSError, ValueError) as exc:
+        logger.error("Benchmark publication failed (%s).", type(exc).__name__)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Benchmark execution failed: {exc}",
+            detail="The benchmark results could not be saved.",
         ) from exc
 
 
@@ -976,6 +981,7 @@ def get_case_pdf_report(case_id: str) -> Response:
             detail=f"Case '{case_id}' not found",
         )
 
+    _require_accepted_ingestion(case_id)
     try:
         from app.core.reporting import generate_case_pdf
 

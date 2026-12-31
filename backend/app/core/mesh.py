@@ -2,12 +2,12 @@
 
 Pipeline:
 1. Binary mask extraction for each segmented structure from labels.nii.gz.
-2. Isosurface generation via vtkFlyingEdges3D in patient physical coordinate space (mm).
+2. Isosurface generation via vtkFlyingEdges3D in local image space (mm).
 3. Non-shrinking surface smoothing via vtkWindowedSincPolyDataFilter.
 4. Curvature-preserving quadric decimation and topological hole repair via pymeshlab
    (with fallback to vtkQuadricDecimation + trimesh repair).
 5. Strict topological validation via trimesh (watertightness, 2-manifold orientation).
-6. Multi-format asset export (.stl, .obj, .glb with PBR colors).
+6. STL/OBJ in patient LPS millimetres, GLB in legacy display coordinates.
 7. Optional unsmoothed Marching Cubes baseline generation for comparison.
 """
 
@@ -135,8 +135,14 @@ def generate_structure_meshes(
     labels_arr = sitk.GetArrayViewFromImage(labels_img)  # (Z, Y, X)
 
     spacing = labels_img.GetSpacing()  # (sx, sy, sz)
-    origin = labels_img.GetOrigin()    # (ox, oy, oz)
     dims = labels_img.GetSize()        # (X, Y, Z)
+    origin = np.asarray(labels_img.GetOrigin(), dtype=np.float64)
+    direction = np.asarray(labels_img.GetDirection(), dtype=np.float64).reshape(3, 3)
+    if not np.allclose(direction.T @ direction, np.eye(3), atol=1e-6, rtol=0) or np.linalg.det(direction) <= 0:
+        raise ValueError("Mesh extraction requires a right-handed orthonormal label direction.")
+    local_to_patient = np.eye(4)
+    local_to_patient[:3, :3] = direction
+    local_to_patient[:3, 3] = origin
 
     # Load structure metadata (name, color, id)
     structures_meta: List[Dict[str, Any]] = []
@@ -192,12 +198,6 @@ def generate_structure_meshes(
         # Zero-pad mask by 1 voxel on all 6 faces to cleanly cap structures touching boundaries (watertight guarantee)
         bin_arr_padded = np.pad(bin_arr, 1, mode="constant", constant_values=0)
         padded_dims = (dims[0] + 2, dims[1] + 2, dims[2] + 2)
-        padded_origin = (
-            origin[0] - spacing[0],
-            origin[1] - spacing[1],
-            origin[2] - spacing[2],
-        )
-
         # In numpy (Z, Y, X), C-order flattening has X changing fastest, matching VTK (X, Y, Z)
         bin_arr_contig = np.ascontiguousarray(bin_arr_padded, dtype=np.uint8)
         vtk_scalars = numpy_to_vtk(bin_arr_contig.ravel(), deep=True, array_type=VTK_UNSIGNED_CHAR)
@@ -205,7 +205,9 @@ def generate_structure_meshes(
         vtk_img = vtkImageData()
         vtk_img.SetDimensions(padded_dims[0], padded_dims[1], padded_dims[2])
         vtk_img.SetSpacing(spacing[0], spacing[1], spacing[2])
-        vtk_img.SetOrigin(padded_origin[0], padded_origin[1], padded_origin[2])
+        # Sample one padded voxel before index zero. VTK applies spacing here;
+        # patient direction and translation are applied once, after processing.
+        vtk_img.SetOrigin(*(-np.asarray(spacing)))
         vtk_img.GetPointData().SetScalars(vtk_scalars)
 
         # 2. Surface extraction via vtkFlyingEdges3D
@@ -249,8 +251,10 @@ def generate_structure_meshes(
         obj_path = meshes_dir / f"{slug}.obj"
         glb_path = meshes_dir / f"{slug}.glb"
 
-        mesh.export(str(stl_path), file_type="stl")
-        mesh.export(str(obj_path), file_type="obj")
+        patient_mesh = mesh.copy()
+        patient_mesh.apply_transform(local_to_patient)
+        patient_mesh.export(str(stl_path), file_type="stl")
+        patient_mesh.export(str(obj_path), file_type="obj")
 
         # Color mesh for GLB asset rendering
         try:
@@ -259,6 +263,9 @@ def generate_structure_meshes(
         except Exception:
             pass
 
+        # Keep the viewer's image-axis numerics (local mm + legacy origin).
+        # GLB is a display asset, not a patient-space or metre-scaled export.
+        mesh.apply_translation(origin)
         mesh.export(str(glb_path), file_type="glb")
 
         mesh_files: Dict[str, str] = {
@@ -280,6 +287,7 @@ def generate_structure_meshes(
             except Exception:
                 pass
             mc_glb_path = meshes_dir / f"{slug}_mc_baseline.glb"
+            mc_mesh.apply_translation(origin)
             mc_mesh.export(str(mc_glb_path), file_type="glb")
             mesh_files["mc_baseline_glb"] = f"meshes/{slug}_mc_baseline.glb"
 

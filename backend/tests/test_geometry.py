@@ -240,6 +240,7 @@ def test_variable_spacing_ct_detection(tmp_path: Path):
 
     z_positions = [0.0, 4.0, 8.0, 16.0, 24.0, 32.0]
     thicknesses = [4.0, 4.0, 4.0, 8.0, 8.0, 8.0]
+    study_uid, series_uid, frame_uid = (generate_uid() for _ in range(3))
 
     for idx, (z, thick) in enumerate(zip(z_positions, thicknesses)):
         file_meta = FileMetaDataset()
@@ -250,8 +251,9 @@ def test_variable_spacing_ct_detection(tmp_path: Path):
         ds = FileDataset(str(raw_dir / f"slice_{idx:02d}.dcm"), {}, file_meta=file_meta, preamble=b"\0" * 128)
         ds.Modality = "CT"
         ds.PatientID = "VAR-CT-001"
-        ds.StudyInstanceUID = generate_uid()
-        ds.SeriesInstanceUID = generate_uid()
+        ds.StudyInstanceUID = study_uid
+        ds.SeriesInstanceUID = series_uid
+        ds.FrameOfReferenceUID = frame_uid
         ds.SOPInstanceUID = file_meta.MediaStorageSOPInstanceUID
         ds.SOPClassUID = file_meta.MediaStorageSOPClassUID
         ds.ImagePositionPatient = [0.0, 0.0, float(z)]

@@ -225,10 +225,10 @@ export const ValidationDashboard: React.FC = () => {
               </thead>
               <tbody className="divide-y divide-white/[0.06]">
                 {rows.map((r, idx) => {
-                  const isDicePass = r.dice >= 0.90;
+                  const isDicePass = r.dice !== null && r.dice >= 0.90;
                   const isMsdPass = r.msd_mm !== null && r.msd_mm <= 2.0;
                   const isHdPass = r.hd95_mm !== null && r.hd95_mm <= 5.0;
-                  const isVolPass = r.vol_err_pct <= 3.0;
+                  const isVolPass = r.vol_err_pct !== null && r.vol_err_pct <= 3.0;
 
                   return (
                     <tr key={idx} className="hover:bg-[#141416]/60 transition-colors">
@@ -243,7 +243,7 @@ export const ValidationDashboard: React.FC = () => {
                       {/* Dice */}
                       <td className="py-3 px-3 text-right font-mono tabular-nums">
                         <span className={isDicePass ? 'text-[#F5F5F7]' : 'text-[#FF9F0A] font-semibold'}>
-                          {r.dice.toFixed(4)}
+                          {r.dice !== null ? r.dice.toFixed(4) : '—'}
                         </span>
                       </td>
 
@@ -264,7 +264,7 @@ export const ValidationDashboard: React.FC = () => {
                       {/* Vol Err % */}
                       <td className="py-3 px-3 text-right font-mono tabular-nums">
                         <span className={isVolPass ? 'text-[#F5F5F7]' : 'text-[#FF9F0A] font-semibold'}>
-                          {r.vol_err_pct.toFixed(2)}%
+                          {r.vol_err_pct !== null ? `${r.vol_err_pct.toFixed(2)}%` : '—'}
                         </span>
                       </td>
 

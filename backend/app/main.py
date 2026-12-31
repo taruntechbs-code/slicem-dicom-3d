@@ -2,8 +2,11 @@
 
 import os
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from app.api.routes import router as api_router
 from app.config import ALLOWED_ORIGINS, SERVICE_NAME, VERSION, ensure_workspace
 from app.models.schemas import HealthResponse
@@ -44,3 +47,11 @@ def health_check() -> HealthResponse:
 
 # Mount API routes under /api
 app.include_router(api_router, prefix="/api")
+
+
+@app.exception_handler(RequestValidationError)
+async def validate_request_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+    route = request.scope.get("route")
+    if getattr(route, "name", None) == "start_segmentation":
+        return JSONResponse(status_code=422, content={"detail": "Invalid segmentation request fields or values."})
+    return await request_validation_exception_handler(request, exc)

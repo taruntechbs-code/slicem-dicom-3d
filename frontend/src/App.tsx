@@ -25,6 +25,7 @@ const FALLBACK_DEMO_CASE: CaseReport = {
   status: 'pass',
   scan: {
     modality: 'CT',
+    intensity_unit: 'HU',
     slice_count: 60,
     rows: 128,
     cols: 128,
@@ -64,12 +65,14 @@ const FALLBACK_DEMO_CASE: CaseReport = {
 
 export const App: React.FC = () => {
   const [appMode, setAppMode] = useState<'overview' | 'pipeline' | 'benchmarks'>('overview');
-  const [currentStep, setCurrentStep] = useState<number>(1);
+  const [selectedStep, setCurrentStep] = useState<number>(1);
   const [backendHealth, setBackendHealth] = useState<HealthResponse | null>(null);
   const [isBackendConnected, setIsBackendConnected] = useState<boolean | null>(null);
   const [cases, setCases] = useState<CaseReport[]>([]);
   const [activeCase, setActiveCase] = useState<CaseReport>(FALLBACK_DEMO_CASE);
   const [frontageLoadingPreset, setFrontageLoadingPreset] = useState<string | null>(null);
+  const ingestionFailed = activeCase.geometry.status === 'FAIL';
+  const currentStep = ingestionFailed ? Math.min(selectedStep, 2) : selectedStep;
 
   // Poll backend health
   const checkHealth = useCallback(async () => {
@@ -206,6 +209,7 @@ export const App: React.FC = () => {
                   const found = cases.find((c) => c.case_id === e.target.value);
                   if (found) {
                     setActiveCase(found);
+                    if (found.geometry.status === 'FAIL') setCurrentStep(2);
                     setAppMode('pipeline');
                   }
                 }}
@@ -248,14 +252,14 @@ export const App: React.FC = () => {
                   <h2 id="stepper-title" className="sr-only">
                     Pipeline Progress
                   </h2>
-                  <Stepper currentStep={currentStep} onSelectStep={(id) => setCurrentStep(id)} />
+                  <Stepper currentStep={currentStep} onSelectStep={setCurrentStep} maxStep={ingestionFailed ? 2 : 5} />
                 </section>
 
                 {/* Live Pipeline Execution Progress Strip */}
                 <div className="p-3 rounded-2xl bg-[#141416] border border-white/[0.08] flex items-center justify-between gap-4 text-xs">
                   <div className="flex items-center gap-3 overflow-x-auto no-scrollbar py-0.5">
                     {[
-                      { step: 1, name: 'Load & Ingest', status: currentStep > 1 ? 'done' : currentStep === 1 ? 'active' : 'idle' },
+                      { step: 1, name: 'Load & Ingest', status: ingestionFailed ? 'failed' : currentStep > 1 ? 'done' : currentStep === 1 ? 'active' : 'idle' },
                       { step: 2, name: 'Geometry Verify', status: currentStep > 2 ? 'done' : currentStep === 2 ? 'active' : 'idle' },
                       { step: 3, name: 'Motion SVR', status: currentStep > 3 ? 'done' : currentStep === 3 ? 'active' : 'idle' },
                       { step: 4, name: 'AI Segmentation', status: currentStep > 4 ? 'done' : currentStep === 4 ? 'active' : 'idle' },
@@ -264,17 +268,21 @@ export const App: React.FC = () => {
                       <div key={st.step} className="flex items-center gap-2 shrink-0">
                         <div className={`w-2 h-2 rounded-full ${st.status === 'done'
                             ? 'bg-[#30D158]'
-                            : st.status === 'active'
-                              ? 'bg-[#0A84FF] animate-pulse ring-4 ring-[#0A84FF]/20'
-                              : 'bg-[#86868B]/40'
+                            : st.status === 'failed'
+                              ? 'bg-[#FF453A]'
+                              : st.status === 'active'
+                                ? 'bg-[#0A84FF] animate-pulse ring-4 ring-[#0A84FF]/20'
+                                : 'bg-[#86868B]/40'
                           }`} />
-                        <span className={`text-[11px] ${st.status === 'done'
-                            ? 'text-[#F5F5F7] font-medium'
-                            : st.status === 'active'
-                              ? 'text-[#0A84FF] font-semibold'
-                              : 'text-[#86868B]'
+                        <span className={`text-[11px] ${st.status === 'failed'
+                            ? 'text-[#FF453A]'
+                            : st.status === 'done'
+                              ? 'text-[#F5F5F7] font-medium'
+                              : st.status === 'active'
+                                ? 'text-[#0A84FF] font-semibold'
+                                : 'text-[#86868B]'
                           }`}>
-                          {st.name}
+                          {st.name}{st.status === 'failed' ? ' (failed)' : ''}
                         </span>
                         {st.step < 5 && <span className="text-[#86868B]/30 ml-1">→</span>}
                       </div>
@@ -865,51 +873,52 @@ const VerifyStepView: React.FC<VerifyStepViewProps> = ({
         </div>
       )}
 
-      {/* Clean 2D Slice Viewer */}
-      <div className="max-w-xl mx-auto space-y-4">
-        <div className="flex items-center justify-between text-xs text-[#86868B]">
-          <span>Axial Slice</span>
-          <span className="font-mono tabular-nums text-[11px] text-[#F5F5F7]">
-            {sliceIndex + 1} / {totalSlices}
-          </span>
-        </div>
+      {g.status !== 'FAIL' && (
+        <div className="max-w-xl mx-auto space-y-4">
+          <div className="flex items-center justify-between text-xs text-[#86868B]">
+            <span>Axial Slice</span>
+            <span className="font-mono tabular-nums text-[11px] text-[#F5F5F7]">
+              {sliceIndex + 1} / {totalSlices}
+            </span>
+          </div>
 
-        <div className="aspect-square bg-black rounded-2xl overflow-hidden border border-white/[0.08] flex items-center justify-center">
-          {imageError ? (
-            <div className="text-center p-4 text-xs text-[#86868B]">
-              Preview not available
-            </div>
-          ) : (
-            <img
-              src={previewUrl}
-              alt={`Slice ${sliceIndex + 1}`}
-              onError={() => setImageError(true)}
-              className="w-full h-full object-contain select-none"
-            />
-          )}
-        </div>
+          <div className="aspect-square bg-black rounded-2xl overflow-hidden border border-white/[0.08] flex items-center justify-center">
+            {imageError ? (
+              <div className="text-center p-4 text-xs text-[#86868B]">
+                Preview not available
+              </div>
+            ) : (
+              <img
+                src={previewUrl}
+                alt={`Slice ${sliceIndex + 1}`}
+                onError={() => setImageError(true)}
+                className="w-full h-full object-contain select-none"
+              />
+            )}
+          </div>
 
-        {/* Sleek Native-Feeling Range Slider */}
-        <input
-          type="range"
-          min={0}
-          max={Math.max(0, totalSlices - 1)}
-          value={sliceIndex}
-          onChange={(e) => setSliceIndex(Number(e.target.value))}
-          className="w-full h-1"
-        />
+          {/* Sleek Native-Feeling Range Slider */}
+          <input
+            type="range"
+            min={0}
+            max={Math.max(0, totalSlices - 1)}
+            value={sliceIndex}
+            onChange={(e) => setSliceIndex(Number(e.target.value))}
+            className="w-full h-1"
+          />
 
-        {/* Primary Continue Button */}
-        <div className="pt-2 flex justify-center">
-          <button
-            onClick={onProceedToCorrect}
-            className="bg-[#0A84FF] hover:bg-[#409CFF] text-white rounded-full px-6 py-2 text-xs font-medium transition-all duration-200 shadow-sm flex items-center gap-1.5"
-          >
-            <span>Continue to Correction</span>
-            <ChevronRight className="w-3.5 h-3.5" />
-          </button>
+          {/* Primary Continue Button */}
+          <div className="pt-2 flex justify-center">
+            <button
+              onClick={onProceedToCorrect}
+              className="bg-[#0A84FF] hover:bg-[#409CFF] text-white rounded-full px-6 py-2 text-xs font-medium transition-all duration-200 shadow-sm flex items-center gap-1.5"
+            >
+              <span>Continue to Correction</span>
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 };
@@ -1337,6 +1346,12 @@ const SegmentStepView: React.FC<SegmentStepViewProps> = ({
 
   const [engine, setEngine] = useState<string>('phantom_threshold');
   const [roiPreset, setRoiPreset] = useState<'all' | 'abdominal' | 'cardiac'>('all');
+  const calibratedHU = scan.modality === 'CT' && scan.intensity_unit === 'HU';
+  const modelRoiAvailable = calibratedHU || scan.modality === 'MRI';
+  const modelRequestAvailable = modelRoiAvailable || ['PT', 'NM', 'CBCT'].includes(scan.modality);
+  const modelRequested = engine.startsWith('totalsegmentator');
+  const engineDisabled = (modelRequested && !modelRequestAvailable)
+    || (engine === 'ct_bone_threshold' && !calibratedHU);
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [progressPercent, setProgressPercent] = useState<number>(0);
   const [progressMessage, setProgressMessage] = useState<string>('');
@@ -1423,10 +1438,10 @@ const SegmentStepView: React.FC<SegmentStepViewProps> = ({
     setProgressMessage('Queueing segmentation job...');
 
     let roi_subset: string[] | null = null;
-    if (roiPreset === 'abdominal') {
+    if (modelRequested && modelRoiAvailable && roiPreset === 'abdominal') {
       roi_subset = ['liver', 'spleen', 'kidney_left', 'kidney_right'];
-    } else if (roiPreset === 'cardiac') {
-      roi_subset = ['heart', 'aorta', 'pulmonary_artery'];
+    } else if (modelRequested && modelRoiAvailable && roiPreset === 'cardiac') {
+      roi_subset = calibratedHU ? ['heart', 'aorta', 'pulmonary_vein'] : ['heart', 'aorta'];
     }
 
     try {
@@ -1506,22 +1521,22 @@ const SegmentStepView: React.FC<SegmentStepViewProps> = ({
                 className="bg-[#141416] border border-white/[0.08] text-[#F5F5F7] rounded-full px-2.5 py-1 text-xs outline-none hover:bg-[#2C2C2E] cursor-pointer"
               >
                 <option value="phantom_threshold">Phantom / Threshold (Fast Local)</option>
-                <option value="ct_bone_threshold">CT Bone / Skull (&gt; 300 HU)</option>
-                <option value="totalsegmentator_fast">TotalSegmentator (Fast)</option>
-                <option value="totalsegmentator_full">TotalSegmentator (Full)</option>
-                <option value="nnunet_custom">nnU-Net Custom (ACDC Cardiac)</option>
+                <option value="ct_bone_threshold" disabled={!calibratedHU}>CT Density Threshold (&gt; 300 HU)</option>
+                <option value="totalsegmentator_fast" disabled={!modelRequestAvailable}>TotalSegmentator (Fast)</option>
+                <option value="totalsegmentator_full" disabled={!modelRequestAvailable}>TotalSegmentator (Full)</option>
+                <option value="nnunet_custom" disabled>nnU-Net Custom (Unavailable)</option>
                 <option value="intensity_otsu">Adaptive Otsu (PET / SPECT / Non-CT)</option>
               </select>
             </div>
 
             {/* ROI Presets */}
-            {engine.startsWith('totalsegmentator') && (
+            {modelRequested && (
               <div className="flex items-center gap-1">
                 {(['all', 'abdominal', 'cardiac'] as const).map((preset) => (
                   <button
                     key={preset}
                     onClick={() => setRoiPreset(preset)}
-                    disabled={isRunning}
+                    disabled={isRunning || !modelRoiAvailable}
                     className={`px-2.5 py-0.5 rounded-full text-[11px] capitalize transition-all ${roiPreset === preset
                         ? 'bg-[#0A84FF] text-white'
                         : 'bg-[#141416] text-[#86868B] hover:text-[#F5F5F7]'
@@ -1537,7 +1552,7 @@ const SegmentStepView: React.FC<SegmentStepViewProps> = ({
           {/* Run Segmentation Button */}
           <button
             onClick={handleStartSegmentation}
-            disabled={isRunning}
+            disabled={isRunning || engineDisabled}
             className="bg-[#0A84FF] hover:bg-[#409CFF] disabled:opacity-50 text-white rounded-full px-5 py-1.5 text-xs font-medium transition-all duration-200 flex items-center gap-1.5 shadow-sm"
           >
             {isRunning && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
@@ -1676,7 +1691,7 @@ const SegmentStepView: React.FC<SegmentStepViewProps> = ({
                           className="w-2.5 h-2.5 rounded-full shrink-0"
                           style={{ backgroundColor: color }}
                         />
-                        <span className="font-medium">{formatStructureName(st.name)}</span>
+                        <span className="font-medium">{st.display_name ?? formatStructureName(st.name)}</span>
                       </div>
 
                       <div className="flex items-center gap-3 font-mono tabular-nums text-[11px]">

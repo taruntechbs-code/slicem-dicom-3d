@@ -10,6 +10,7 @@ export type ScanModality = 'CT' | 'MRI' | 'PT' | 'NM' | 'CR' | 'DX' | 'MG' | 'RF
 
 export interface ScanReport {
   modality: ScanModality;
+  intensity_unit?: 'HU' | 'generic' | null;
   slice_count: number;
   rows: number;
   cols: number;
@@ -40,6 +41,8 @@ export interface MotionReport {
 export interface SegmentationReport {
   status: StageStatus;
   model_used: string | null;
+  task?: string | null;
+  requested_engine?: string | null;
   runtime_sec: number | null;
   peak_vram_mb: number | null;
   device?: string | null;
@@ -51,6 +54,7 @@ export interface SegmentationReport {
 export interface StructureReport {
   id: number;
   name: string;
+  display_name?: string | null;
   color?: string | null;
   volume_mm3: number;
   surface_area_mm2: number;

@@ -44,7 +44,7 @@ def test_phantom_segmentation_end_to_end(tmp_path: Path):
     )
 
     # 2. Analyze geometry & run isotropic geometry correction to 1.0 mm
-    analyze_dicom_series(raw_dir, case_dir, "TEST-SEG-PHANTOM")
+    analyze_dicom_series(raw_dir, case_dir, "TEST-SEG-PHANTOM", synthetic_phantom=True)
     iso_img, _ = correct_volume_geometry(case_dir, isotropic_spacing_mm=1.0)
     assert iso_img.GetSpacing() == (1.0, 1.0, 1.0)
 
@@ -245,6 +245,7 @@ def test_segmentation_with_clinical_nonzero_origin(tmp_path: Path):
         status="pass",
         scan=ScanReport(
             modality="CT",
+            intensity_unit="HU",
             slice_count=30,
             rows=64,
             cols=64,
@@ -349,6 +350,7 @@ def test_ct_bone_threshold_and_boundary_capping(tmp_path: Path):
         status="pass",
         scan=ScanReport(
             modality="CT",
+            intensity_unit="HU",
             slice_count=30,
             rows=32,
             cols=32,
@@ -434,6 +436,7 @@ def test_totalsegmentator_isolated_subprocess_invocation(tmp_path: Path, monkeyp
         status="pass",
         scan=ScanReport(
             modality="CT",
+            intensity_unit="HU",
             slice_count=12,
             rows=32,
             cols=32,
@@ -547,6 +550,7 @@ def test_totalsegmentator_subprocess_failure_handling(tmp_path: Path, monkeypatc
         status="pass",
         scan=ScanReport(
             modality="CT",
+            intensity_unit="HU",
             slice_count=8,
             rows=16,
             cols=16,
@@ -599,8 +603,8 @@ def test_totalsegmentator_subprocess_failure_handling(tmp_path: Path, monkeypatc
     with pytest.raises(RuntimeError) as exc_info:
         run_segmentation(case_dir, engine="totalsegmentator_fast")
 
-    assert "Simulated MPS / OOM out of memory crash on macOS" in str(exc_info.value)
     assert "code 1" in str(exc_info.value)
+    assert "Simulated MPS / OOM out of memory crash" not in str(exc_info.value)
 
     # 2. Verify async background worker updates segment_job.json to failed
     from app.api.routes import _run_segment_task, _get_segment_job
@@ -608,7 +612,7 @@ def test_totalsegmentator_subprocess_failure_handling(tmp_path: Path, monkeypatc
 
     job_status = _get_segment_job(case_dir)
     assert job_status["status"] == "failed"
-    assert "Simulated MPS / OOM out of memory crash" in (job_status["error"] or "")
+    assert job_status["error"] == "TotalSegmentator failed (code 1)."
 
 
 def test_totalsegmentator_mps_selection_and_cpu_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -639,6 +643,7 @@ def test_totalsegmentator_mps_selection_and_cpu_fallback(tmp_path: Path, monkeyp
         status="pass",
         scan=ScanReport(
             modality="CT",
+            intensity_unit="HU",
             slice_count=10,
             rows=20,
             cols=20,
@@ -808,6 +813,7 @@ def test_totalsegmentator_forces_cpu_on_hf_spaces(tmp_path: Path, monkeypatch: p
         status="pass",
         scan=ScanReport(
             modality="CT",
+            intensity_unit="HU",
             slice_count=8,
             rows=16,
             cols=16,

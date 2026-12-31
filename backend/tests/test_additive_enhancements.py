@@ -6,7 +6,7 @@ Coverage:
 3. Enhanced multi-frame DICOM unpacking with PerFrameFunctionalGroupsSequence.
 """
 
-import os
+import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -92,11 +92,12 @@ def test_totalsegmentator_mr_routing(tmp_path: Path):
         assert captured_cmd[ta_idx + 1] == "total"
 
 
-def test_totalsegmentator_task_overrides(tmp_path: Path):
+def test_totalsegmentator_task_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Verify task overrides (breasts, heartchambers_highres) on TotalSegmentator."""
     vol_file = tmp_path / "volume_iso.nii.gz"
     vol_file.touch()
 
+    monkeypatch.setenv("TOTALSEG_HOME_DIR", str(tmp_path))
     captured_cmd = None
 
     def fake_subprocess_run(cmd, *args, **kwargs):
@@ -114,7 +115,7 @@ def test_totalsegmentator_task_overrides(tmp_path: Path):
             _segment_totalsegmentator(
                 volume_path=vol_file,
                 modality="CT",
-                fast=True,
+                fast=False,
                 task="breasts",
             )
         except RuntimeError:
@@ -124,34 +125,31 @@ def test_totalsegmentator_task_overrides(tmp_path: Path):
         ta_idx = captured_cmd.index("-ta")
         assert captured_cmd[ta_idx + 1] == "breasts"
 
-        # 2. Test heartchambers_highres without license raises ValueError
-        with patch.dict(os.environ, {}, clear=True):
-            if "TOTALSEG_LICENSE_KEY" in os.environ:
-                del os.environ["TOTALSEG_LICENSE_KEY"]
-            with pytest.raises(ValueError, match="TOTALSEG_LICENSE_KEY"):
-                _segment_totalsegmentator(
-                    volume_path=vol_file,
-                    modality="CT",
-                    fast=False,
-                    task="heartchambers_highres",
-                )
+        assert "--fast" not in captured_cmd
 
-        # 3. Test heartchambers_highres with license configured
-        with patch.dict(os.environ, {"TOTALSEG_LICENSE_KEY": "test_academic_license"}):
-            captured_cmd = None
-            try:
-                _segment_totalsegmentator(
-                    volume_path=vol_file,
-                    modality="CT",
-                    fast=False,
-                    task="heartchambers_highres",
-                )
-            except RuntimeError:
-                pass
+        with pytest.raises(ValueError, match="requires a license"):
+            _segment_totalsegmentator(
+                volume_path=vol_file,
+                modality="CT",
+                fast=False,
+                task="heartchambers_highres",
+            )
 
-            assert captured_cmd is not None
-            ta_idx = captured_cmd.index("-ta")
-            assert captured_cmd[ta_idx + 1] == "heartchambers_highres"
+        (tmp_path / "config.json").write_text(json.dumps({"license_number": "test_fixture"}))
+        captured_cmd = None
+        with pytest.raises(RuntimeError, match="code 1"):
+            _segment_totalsegmentator(
+                volume_path=vol_file,
+                modality="CT",
+                fast=False,
+                task="heartchambers_highres",
+            )
+
+        assert captured_cmd is not None
+        ta_idx = captured_cmd.index("-ta")
+        assert captured_cmd[ta_idx + 1] == "heartchambers_highres"
+        assert "test_fixture" not in captured_cmd
+        assert "--fast" not in captured_cmd
 
 
 def test_segment_request_schema():
@@ -288,6 +286,9 @@ def _create_synthetic_multiframe_dicom(
     ds.SOPClassUID = file_meta.MediaStorageSOPClassUID
     ds.SOPInstanceUID = file_meta.MediaStorageSOPInstanceUID
     ds.Modality = "CT"
+    ds.StudyInstanceUID = pydicom.uid.generate_uid()
+    ds.SeriesInstanceUID = pydicom.uid.generate_uid()
+    ds.FrameOfReferenceUID = pydicom.uid.generate_uid()
     ds.NumberOfFrames = num_frames
     ds.Rows = 32
     ds.Columns = 32

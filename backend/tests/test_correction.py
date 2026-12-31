@@ -120,6 +120,7 @@ def test_motion_recovery_5mm(tmp_path: Path):
         clean_img,
         max_shift_mm=5.0,
         seed=42,
+        calibrated_hu=True,
     )
     assert max(known_shifts) > 2.0
 
@@ -129,6 +130,7 @@ def test_motion_recovery_5mm(tmp_path: Path):
         perturbed_img,
         known_initial_shifts_mm=known_shifts,
         case_dir=case_dir,
+        calibrated_hu=True,
     )
 
     # Verification: residual must be < 1.0 mm and not flagged
@@ -237,6 +239,7 @@ def test_gantry_tilt_deskew_sign_regression(tmp_path: Path):
 
     study_uid = generate_uid()
     series_uid = generate_uid()
+    frame_uid = generate_uid()
 
     for k in range(S):
         zk = k * sz
@@ -270,6 +273,7 @@ def test_gantry_tilt_deskew_sign_regression(tmp_path: Path):
         ds.Modality = "CT"
         ds.SeriesInstanceUID = series_uid
         ds.StudyInstanceUID = study_uid
+        ds.FrameOfReferenceUID = frame_uid
         ds.SOPInstanceUID = file_meta.MediaStorageSOPInstanceUID
         ds.SOPClassUID = CTImageStorage
         ds.InstanceNumber = k + 1

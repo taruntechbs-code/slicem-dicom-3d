@@ -1,10 +1,9 @@
-"""Anatomical segmentation pipeline and topological cleanup engine (Phase 3).
+"""Segmentation execution and topology cleanup.
 
 Supported engines:
 - phantom_threshold: Deterministic HU/intensity thresholding for phantoms and unit testing.
 - totalsegmentator_fast: Fast multi-organ deep CNN inference (TotalSegmentator).
 - totalsegmentator_full: Full-resolution multi-organ deep CNN inference.
-- nnunet_custom: Custom nnU-Net v2 prediction hook (Phase 5 ACDC cardiac weights).
 
 Topology Cleanup:
 - Connected-component analysis on discrete multi-label masks via SimpleITK.
@@ -13,32 +12,36 @@ Topology Cleanup:
 - Flagging empty or fragmented structures (> 1 major component).
 """
 
+from dataclasses import dataclass
 import json
 import logging
 import os
 from pathlib import Path
-import platform
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
-from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import SimpleITK as sitk
 
-from app.core.geometry import normalize_modality
+from app.core.geometry import canonical_dicom_modality
+from app.core.label_alignment import Grid, align_external_labels, validate_reference_grid
+from app.core.segmentation_policy import (
+    Acquisition,
+    MODEL_ENGINES,
+    THRESHOLD_ENGINES,
+    VOLUMETRIC_FALLBACK,
+    SegmentationRequestError,
+    SegmentationResultError,
+    resolve_acquisition,
+    select_model_task,
+    threshold_display_name,
+)
 from app.models.schemas import CaseReport, StageStatus, StructureReport
 
 logger = logging.getLogger("slicem.segment")
-
-EngineType = Literal[
-    "phantom_threshold",
-    "ct_bone_threshold",
-    "totalsegmentator_fast",
-    "totalsegmentator_full",
-    "nnunet_custom",
-    "intensity_otsu",
-]
 
 CANONICAL_STRUCTURE_COLORS: List[str] = [
     "#38BDF8",  # 1. Sky blue
@@ -176,17 +179,15 @@ def cleanup_and_check_topology(
 
 def _segment_phantom_threshold(
     volume_img: sitk.Image,
-    modality: str,
-    is_synthetic_phantom: bool = True,
+    acquisition: Acquisition,
 ) -> Tuple[sitk.Image, Dict[int, str]]:
     """Segment synthetic phantom or clinical foreground structures via deterministic HU/intensity thresholding."""
     vol_arr = sitk.GetArrayViewFromImage(volume_img)
 
-    if modality == "CT":
+    if acquisition.calibrated_hu:
         # Phantom sphere / soft tissue foreground is > -200 HU, background air is -1000 HU
         mask = vol_arr > -200.0
     else:
-        # MRI intensity threshold
         v_min, v_max = float(np.min(vol_arr)), float(np.max(vol_arr))
         mask = vol_arr > (v_min + 0.25 * (v_max - v_min))
 
@@ -195,7 +196,7 @@ def _segment_phantom_threshold(
 
     label_img = sitk.GetImageFromArray(label_arr)
     label_img.CopyInformation(volume_img)
-    label_name = "phantom_sphere" if is_synthetic_phantom else "tissue_volume"
+    label_name = "phantom_sphere" if acquisition.synthetic_phantom else "tissue_volume"
     label_names = {1: label_name}
 
     return label_img, label_names
@@ -204,9 +205,8 @@ def _segment_phantom_threshold(
 def _segment_ct_bone_threshold(
     volume_img: sitk.Image,
 ) -> Tuple[sitk.Image, Dict[int, str]]:
-    """Segment cortical bone and skull structures via deterministic thresholding (> 300 HU)."""
+    """Select voxels above 300 HU for subsequent largest-component cleanup."""
     vol_arr = sitk.GetArrayViewFromImage(volume_img)
-    # Cortical bone and skull are > 300 HU; strips away soft tissue and CT scanner headrest
     mask = vol_arr > 300.0
 
     label_arr = np.zeros(vol_arr.shape, dtype=np.uint16)
@@ -223,7 +223,7 @@ def _segment_intensity_otsu(
     volume_img: sitk.Image,
     modality: str,
 ) -> Tuple[sitk.Image, Dict[int, str]]:
-    """Segment volumetric anatomy or high-uptake regions via adaptive Otsu thresholding."""
+    """Select a high-intensity region using Otsu or a relative threshold."""
     vol_arr = sitk.GetArrayViewFromImage(volume_img)
     mask_arr = None
 
@@ -238,7 +238,7 @@ def _segment_intensity_otsu(
         if 20 <= fg_count <= 0.95 * total_count:
             mask_arr = candidate_arr
     except Exception as exc:
-        logger.warning("SimpleITK OtsuThreshold failed (%s); using 85th-percentile fallback", exc)
+        logger.warning("SimpleITK Otsu threshold failed (%s); using relative threshold.", type(exc).__name__)
 
     if mask_arr is None:
         p85 = float(np.percentile(vol_arr, 85.0))
@@ -258,14 +258,28 @@ def _segment_intensity_otsu(
     label_img = sitk.GetImageFromArray(label_arr)
     label_img.CopyInformation(volume_img)
 
-    mod_upper = normalize_modality(modality)
-    if mod_upper in ("PT", "NM"):
+    if modality in ("PT", "NM"):
         struct_name = "high_uptake_region"
     else:
         struct_name = "volumetric_anatomy"
 
     label_names = {1: struct_name}
     return label_img, label_names
+
+
+def _select_model_device() -> str:
+    if os.getenv("SPACE_ID"):
+        return "cpu"
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return "gpu"
+        if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+            return "mps"
+    except ImportError:
+        pass
+    return "cpu"
 
 
 def _segment_totalsegmentator(
@@ -275,206 +289,139 @@ def _segment_totalsegmentator(
     roi_subset: Optional[List[str]] = None,
     job_callback: Optional[Callable[[int, str], None]] = None,
     task: Optional[str] = None,
+    *,
+    model_task: Optional[Tuple[str, Dict[int, str]]] = None,
+    reference: Optional[sitk.Image] = None,
+    reference_grid: Optional[Grid] = None,
 ) -> Tuple[sitk.Image, Dict[int, str], str]:
-    """Execute TotalSegmentator in an isolated subprocess with macOS-safe multiprocessing/device settings.
-
-    Running in an isolated subprocess avoids Apple Silicon MPS 3D operator crashes and
-    multiprocessing fork memory corruption inside FastAPI.
-    """
-    # 1. Determine CLI binary or module fallback
+    """Execute the validated task and accept only aligned, discrete model output."""
+    chosen_task, task_map = model_task or select_model_task(
+        canonical_dicom_modality(modality), fast, task, roi_subset
+    )
     cli_path = Path(sys.executable).parent / "TotalSegmentator"
     if cli_path.is_file() and os.access(cli_path, os.X_OK):
         base_cmd = [str(cli_path)]
     else:
         base_cmd = [sys.executable, "-m", "totalsegmentator.bin.TotalSegmentator"]
 
-    # 2. Output multi-label nifti path
-    case_dir = volume_path.parent
-    out_ml_path = case_dir / "totalseg_multilabel.nii.gz"
-    if out_ml_path.is_file():
-        try:
-            out_ml_path.unlink()
-        except Exception:
-            pass
-
-    # 3. Determine device
-    # If running on Hugging Face Spaces (SPACE_ID is set), force TotalSegmentator subprocess to "cpu"
-    # because ZeroGPU's dynamic CUDA emulation is only active inside functions decorated with @spaces.GPU,
-    # and unmanaged subprocesses attempting --device gpu will fail or hang.
-    # Otherwise:
-    # If CUDA is available -> "gpu"
-    # Else if Apple Silicon MPS is available -> "mps"
-    # Else -> "cpu"
-    is_hf_space = bool(os.getenv("SPACE_ID"))
-
-    cuda_available = False
-    mps_available = False
-    try:
-        import torch
-
-        cuda_available = bool(torch.cuda.is_available())
-        mps_available = bool(getattr(torch.backends, "mps", None) and torch.backends.mps.is_available())
-    except Exception:
-        pass
-
-    if is_hf_space:
-        target_device = "cpu"
-    elif cuda_available:
-        target_device = "gpu"
-    elif mps_available:
-        target_device = "mps"
-    else:
-        target_device = "cpu"
-
-    norm_mod = normalize_modality(modality)
-    if norm_mod not in ("CT", "MR", "MRI"):
-        raise ValueError(
-            f"TotalSegmentator only supports CT and MR/MRI modalities (got '{modality}')."
-        )
-
-    if task:
-        if task == "heartchambers_highres" and not os.environ.get("TOTALSEG_LICENSE_KEY"):
-            raise ValueError(
-                "Task 'heartchambers_highres' requires TOTALSEG_LICENSE_KEY environment variable to be configured."
-            )
-        chosen_task = task
-    elif norm_mod in ("MRI", "MR"):
-        chosen_task = "total_mr"
-    else:
-        chosen_task = "total"
-
-    def build_cmd(dev: str) -> List[str]:
-        c = list(base_cmd)
-        c.extend([
-            "-i", str(volume_path),
-            "-o", str(out_ml_path),
-            "--ml",
-            "-ta", chosen_task,
-            "--device", dev,
-            "--nr_thr_resamp", "1",
-            "--nr_thr_saving", "1",
-        ])
-        if fast:
-            c.append("--fast")
-        if roi_subset and len(roi_subset) > 0:
-            c.append("-rs")
-            c.extend(roi_subset)
-        return c
-
-    # 4. macOS-safe environment dict inheriting os.environ
     env = os.environ.copy()
-    env["OBJC_DISABLE_INITIALIZE_FORK_SAFETY"] = "YES"
-    env["KMP_DUPLICATE_LIB_OK"] = "TRUE"
-    env["OMP_NUM_THREADS"] = "4"
-    env["MKL_NUM_THREADS"] = "4"
-    env["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"
-    env["TOTALSEG_DISABLE_STATS"] = "1"
+    env.update({
+        "OBJC_DISABLE_INITIALIZE_FORK_SAFETY": "YES",
+        "KMP_DUPLICATE_LIB_OK": "TRUE",
+        "OMP_NUM_THREADS": "4",
+        "MKL_NUM_THREADS": "4",
+        "PYTORCH_ENABLE_MPS_FALLBACK": "1",
+        "TOTALSEG_DISABLE_STATS": "1",
+    })
+    device = _select_model_device()
+    mode = "fast" if fast else "full"
 
-    actual_device = target_device
-    cmd = build_cmd(target_device)
+    with TemporaryDirectory(prefix=".totalseg-", dir=volume_path.parent) as output_dir:
+        out_path = Path(output_dir) / "labels.nii.gz"
 
-    if job_callback:
-        job_callback(35, f"Running TotalSegmentator subprocess ({'fast' if fast else 'full'}, device={target_device})...")
-
-    logger.info("Executing TotalSegmentator subprocess: %s", " ".join(cmd))
-
-    # 5. Run subprocess and capture output
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        env=env,
-    )
-
-    # If target_device == "mps" and subprocess fails or crashes, retry once with "cpu"
-    if proc.returncode != 0 and target_device == "mps":
-        raw_err = proc.stderr or proc.stdout or ""
-        logger.warning(
-            "TotalSegmentator failed on MPS (exit code %d). Retrying with CPU fallback. Error:\n%s",
-            proc.returncode,
-            raw_err[-500:] if raw_err else "",
-        )
-        actual_device = "cpu"
-        cmd = build_cmd("cpu")
-        if job_callback:
-            job_callback(40, f"Retrying TotalSegmentator subprocess on CPU fallback ({'fast' if fast else 'full'}, device=cpu)...")
-        logger.info("Executing TotalSegmentator retry on CPU: %s", " ".join(cmd))
-        if out_ml_path.is_file():
+        def predict(dev: str) -> subprocess.CompletedProcess:
+            cmd = base_cmd + [
+                "-i", str(volume_path), "-o", str(out_path), "--ml", "-ta", chosen_task,
+                "--device", dev, "--nr_thr_resamp", "1", "--nr_thr_saving", "1",
+            ]
+            if fast:
+                cmd.append("--fast")
+            if roi_subset:
+                cmd.extend(["-rs", *roi_subset])
             try:
-                out_ml_path.unlink()
-            except Exception:
-                pass
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            env=env,
-        )
+                return subprocess.run(cmd, capture_output=True, text=True, env=env)
+            except OSError:
+                raise SegmentationResultError("The TotalSegmentator runtime could not be started.", 503) from None
 
-    if proc.returncode != 0:
-        raw_err = proc.stderr or proc.stdout or ""
-        err_lines = [line.strip() for line in raw_err.splitlines() if line.strip()]
-        last_lines = "\n".join(err_lines[-10:]) if err_lines else f"Process exited with code {proc.returncode}"
-        logger.error("TotalSegmentator failed (code %d):\n%s", proc.returncode, last_lines)
-        raise RuntimeError(
-            f"TotalSegmentator failed (code {proc.returncode}):\n{last_lines}"
-        )
+        if job_callback:
+            job_callback(35, f"Running TotalSegmentator ({mode}, device={device})...")
+        proc = predict(device)
+        if proc.returncode != 0 and device == "mps":
+            logger.warning("TotalSegmentator MPS execution failed (code %d); retrying on CPU.", proc.returncode)
+            device = "cpu"
+            out_path.unlink(missing_ok=True)
+            if job_callback:
+                job_callback(40, f"Retrying TotalSegmentator on CPU ({mode})...")
+            proc = predict(device)
+        if proc.returncode != 0:
+            raise SegmentationResultError(f"TotalSegmentator failed (code {proc.returncode}).")
+        if not out_path.is_file():
+            raise SegmentationResultError("Invalid external output: TotalSegmentator returned no label file.")
 
-    if not out_ml_path.is_file():
-        raise FileNotFoundError(
-            f"TotalSegmentator finished with code 0, but output file '{out_ml_path}' was not generated."
-        )
+        if reference is None:
+            reference = sitk.ReadImage(str(volume_path))
+        if reference_grid is None:
+            reference_grid = validate_reference_grid(volume_path, reference)
+        labels = align_external_labels(out_path, reference, reference_grid, task_map)
 
-    # 6. Read generated multi-label NIfTI image
-    label_img = sitk.ReadImage(str(out_ml_path))
+    present = np.unique(sitk.GetArrayViewFromImage(labels))
+    selected = set(roi_subset) if roi_subset else set(task_map.values())
+    names = {int(i): task_map[i] for i in present if i and task_map[i] in selected}
+    return labels, names, device
 
-    # Match reference image physical metadata
-    ref_img = sitk.ReadImage(str(volume_path))
-    if label_img.GetSize() != ref_img.GetSize():
-        from app.core.geometry import resample_label_to_reference
-        label_img = resample_label_to_reference(label_img, ref_img)
+
+@dataclass(frozen=True)
+class SegmentationPlan:
+    volume_path: Path
+    report: CaseReport
+    acquisition: Acquisition
+    requested_engine: str
+    engine: str
+    roi_subset: Optional[List[str]]
+    model_task: Optional[Tuple[str, Dict[int, str]]]
+    fallback_reason: Optional[str]
+
+
+def prepare_segmentation(
+    case_dir: Path,
+    engine: str,
+    roi_subset: Optional[List[str]] = None,
+    task: Optional[str] = None,
+    *,
+    report: Optional[CaseReport] = None,
+) -> SegmentationPlan:
+    """Resolve server-owned acquisition metadata and validate the request once."""
+    if report is None:
+        try:
+            report = CaseReport.model_validate_json((case_dir / "report.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            raise SegmentationRequestError("Case report is unavailable.", 404) from None
+        except (OSError, ValueError):
+            raise SegmentationRequestError("Persisted case report is invalid.") from None
+
+    acquisition = resolve_acquisition(case_dir, report)
+    requested_engine = engine
+    model_task = None
+    fallback_reason = None
+    if engine == "nnunet_custom":
+        raise SegmentationRequestError("The custom nnU-Net engine is unavailable.", 503)
+    if engine in MODEL_ENGINES:
+        if acquisition.modality in VOLUMETRIC_FALLBACK and task is None and not roi_subset:
+            engine = "intensity_otsu"
+            fallback_reason = (
+                f"TotalSegmentator supports CT/MRI only (detected {acquisition.modality}); "
+                "routed to adaptive Otsu volumetric fallback"
+            )
+        else:
+            if acquisition.modality == "CT" and not acquisition.calibrated_hu:
+                raise SegmentationRequestError("CT anatomical segmentation requires verified HU calibration.")
+            model_task = select_model_task(
+                acquisition.modality, engine == "totalsegmentator_fast", task, roi_subset
+            )
+    elif engine in THRESHOLD_ENGINES:
+        if task is not None or roi_subset:
+            raise SegmentationRequestError("TotalSegmentator task and ROI overrides require a compatible model engine.")
+        if engine == "ct_bone_threshold" and not acquisition.calibrated_hu:
+            raise SegmentationRequestError("The density threshold requires CT with verified HU calibration.")
     else:
-        label_img.CopyInformation(ref_img)
+        raise SegmentationRequestError("Unsupported segmentation engine.")
 
-    # 7. Map unique label IDs to official anatomical structure names
-    seg_arr = sitk.GetArrayViewFromImage(label_img)
-    unique_ids = [int(x) for x in np.unique(seg_arr) if x > 0]
-
-    try:
-        from totalsegmentator.map_to_binary import class_map
-        task_map = class_map.get(chosen_task, class_map.get("total", {}))
-    except Exception:
-        task_map = {}
-
-    label_names: Dict[int, str] = {}
-    for uid in unique_ids:
-        label_names[uid] = task_map.get(uid, f"structure_{uid}")
-
-    if roi_subset and len(roi_subset) > 0:
-        subset_set = set(roi_subset)
-        label_names = {uid: name for uid, name in label_names.items() if name in subset_set}
-
-    try:
-        out_ml_path.unlink()
-    except Exception:
-        pass
-
-    return label_img, label_names, actual_device
-
-
-def _segment_nnunet_custom(
-    volume_path: Path,
-    modality: str,
-) -> Tuple[sitk.Image, Dict[int, str]]:
-    """Execute custom nnU-Net v2 model inference for cardiac MRI (Phase 5)."""
-    results_folder = os.environ.get("NNUNET_RESULTS_FOLDER")
-    if not results_folder or not Path(results_folder).is_dir():
-        raise RuntimeError(
-            "nnU-Net v2 weights not configured for Phase 5 ACDC cardiac MRI. "
-            "Please set the NNUNET_RESULTS_FOLDER environment variable and ensure trained weights are present."
-        )
-
-    raise NotImplementedError("nnU-Net v2 execution requires configured checkpoint in NNUNET_RESULTS_FOLDER.")
+    vol_path = case_dir / "volume_corrected.nii.gz"
+    if not vol_path.is_file():
+        vol_path = case_dir / "volume_iso.nii.gz"
+    if not vol_path.is_file():
+        raise SegmentationRequestError("Segmentation requires a corrected or isotropic volume. Run Correct first.")
+    return SegmentationPlan(vol_path, report, acquisition, requested_engine, engine, roi_subset, model_task, fallback_reason)
 
 
 def run_segmentation(
@@ -484,182 +431,103 @@ def run_segmentation(
     job_callback: Optional[Callable[[int, str], None]] = None,
     task: Optional[str] = None,
 ) -> CaseReport:
-    """Run modular multi-organ anatomical segmentation, cleanup, and metrics export.
+    """Validate and run segmentation for a persisted case."""
+    return execute_segmentation(prepare_segmentation(case_dir, engine, roi_subset, task), job_callback)
 
-    Args:
-        case_dir: Path to case directory containing report.json and corrected volume.
-        engine: One of 'phantom_threshold', 'totalsegmentator_fast',
-                'totalsegmentator_full', or 'nnunet_custom'.
-        roi_subset: Optional list of anatomical structures to isolate.
-        job_callback: Optional progress reporter callback (progress_percent: int, message: str).
-        task: Optional task override for TotalSegmentator (e.g. 'breasts', 'heartchambers_highres', 'total_mr').
 
-    Returns:
-        Updated CaseReport with populated segmentation metrics and structures list.
-    """
-    report_file = case_dir / "report.json"
-    if not report_file.is_file():
-        raise FileNotFoundError(f"Case report not found at {report_file}")
-
-    report = CaseReport.model_validate_json(report_file.read_text())
-
-    # 1. Locate isotropic or motion-corrected volume
-    vol_path = case_dir / "volume_corrected.nii.gz"
-    if not vol_path.is_file():
-        vol_path = case_dir / "volume_iso.nii.gz"
-    if not vol_path.is_file():
-        raise FileNotFoundError(
-            f"No corrected or isotropic 3D volume found in {case_dir}. "
-            "Please run Stop 3 (Correct) prior to segmentation."
-        )
-
-    if job_callback:
-        job_callback(10, f"Loading volume from {vol_path.name}...")
-
+def execute_segmentation(
+    plan: SegmentationPlan, job_callback: Optional[Callable[[int, str], None]] = None
+) -> CaseReport:
+    """Produce and verify segmentation results before publishing artifacts."""
+    acquisition = plan.acquisition
+    report = plan.report
+    engine = plan.engine
+    vol_path = plan.volume_path
+    case_dir = vol_path.parent
     t0 = time.time()
-
-    # Safe Routing: TotalSegmentator requires CT or MRI; automatically fall back to adaptive Otsu on other modalities
-    raw_mod = getattr(report.scan, "modality", None)
-    if not raw_mod or str(raw_mod).strip().upper() == "UNKNOWN":
-        geom_meta_file = case_dir / "geometry_meta.json"
-        if geom_meta_file.is_file():
-            try:
-                g_meta = json.loads(geom_meta_file.read_text())
-                raw_mod = g_meta.get("modality")
-            except Exception:
-                pass
-
-    persisted_modality = normalize_modality(raw_mod)
-    is_ct_or_mr = persisted_modality in {"CT", "MR", "MRI"}
-    fallback_reason: Optional[str] = None
-
-    if engine in ("totalsegmentator_fast", "totalsegmentator_full") and not is_ct_or_mr:
-        detected_label = report.scan.modality if report.scan.modality != "UNKNOWN" else persisted_modality
-        fallback_reason = (
-            f"TotalSegmentator supports CT/MRI only (detected {detected_label}); "
-            "routed to adaptive Otsu volumetric fallback"
-        )
-        logger.warning(
-            "TotalSegmentator requested for %s modality which is not CT/MRI. Automatically routing to intensity_otsu.",
-            detected_label,
-        )
-        engine = "intensity_otsu"
-
-    # Track VRAM if CUDA is available
-    peak_vram_mb: Optional[float] = None
+    if job_callback:
+        job_callback(10, "Loading corrected volume...")
     try:
-        import torch
+        volume_img = sitk.ReadImage(str(vol_path))
+    except RuntimeError:
+        raise SegmentationRequestError("The corrected volume could not be read.") from None
+    if volume_img.GetDimension() != 3 or volume_img.GetNumberOfComponentsPerPixel() != 1:
+        raise SegmentationRequestError("Segmentation requires a scalar 3D corrected volume.")
+    try:
+        reference_grid = validate_reference_grid(vol_path, volume_img)
+    except SegmentationResultError:
+        raise SegmentationRequestError("The corrected volume lacks a valid patient-space grid. Run Correct again.") from None
+    vol_arr = sitk.GetArrayViewFromImage(volume_img)
+    if vol_arr.dtype.kind not in "iuf" or not np.isfinite(vol_arr).all():
+        raise SegmentationRequestError("The corrected volume must contain real, finite intensities.")
 
-        if torch.cuda.is_available():
-            torch.cuda.reset_peak_memory_stats()
-    except Exception:
-        pass
-
-    # 2. Run selected segmentation engine
     if job_callback:
         job_callback(30, f"Executing segmentation engine '{engine}'...")
-
     actual_device = "cpu"
-
     if engine == "phantom_threshold":
-        volume_img = sitk.ReadImage(str(vol_path))
-        is_synthetic = (
-            (case_dir / "raw_dicom" / "phantom_truth.json").is_file()
-            or (case_dir / "phantom_truth.json").is_file()
-            or (case_dir.parent / "raw" / "phantom_truth.json").is_file()
-            or "phantom" in report.case_id.lower()
-        )
-        raw_label_img, label_names = _segment_phantom_threshold(
-            volume_img, report.scan.modality, is_synthetic_phantom=is_synthetic
-        )
+        raw_label_img, label_names = _segment_phantom_threshold(volume_img, acquisition)
     elif engine == "ct_bone_threshold":
-        volume_img = sitk.ReadImage(str(vol_path))
         raw_label_img, label_names = _segment_ct_bone_threshold(volume_img)
     elif engine == "intensity_otsu":
-        volume_img = sitk.ReadImage(str(vol_path))
-        raw_label_img, label_names = _segment_intensity_otsu(volume_img, report.scan.modality)
-    elif engine in ("totalsegmentator_fast", "totalsegmentator_full"):
-        fast_mode = engine == "totalsegmentator_fast"
+        raw_label_img, label_names = _segment_intensity_otsu(volume_img, acquisition.modality)
+    else:
         raw_label_img, label_names, actual_device = _segment_totalsegmentator(
             volume_path=vol_path,
-            modality=report.scan.modality,
-            fast=fast_mode,
-            roi_subset=roi_subset,
+            modality=acquisition.modality,
+            fast=engine == "totalsegmentator_fast",
+            roi_subset=plan.roi_subset,
             job_callback=job_callback,
-            task=task,
-        )
-        volume_img = sitk.ReadImage(str(vol_path))
-    elif engine == "nnunet_custom":
-        raw_label_img, label_names = _segment_nnunet_custom(
-            volume_path=vol_path,
-            modality=report.scan.modality,
-        )
-        volume_img = sitk.ReadImage(str(vol_path))
-    else:
-        raise ValueError(
-            f"Unsupported engine '{engine}'. Choose from: "
-            "phantom_threshold, ct_bone_threshold, totalsegmentator_fast, totalsegmentator_full, nnunet_custom, intensity_otsu."
+            model_task=plan.model_task,
+            reference=volume_img,
+            reference_grid=reference_grid,
         )
 
     # 3. Topological cleanup & component integrity audit
     if job_callback:
         job_callback(65, "Performing topological cleanup and disconnected island removal...")
 
+    display_names = {
+        i: threshold_display_name(name, acquisition.calibrated_hu)
+        for i, name in label_names.items()
+    } if engine in THRESHOLD_ENGINES else {}
     cleaned_label_img, topology_meta, topology_warnings = cleanup_and_check_topology(
         raw_label_img,
-        label_names,
+        {i: display_names.get(i) or name for i, name in label_names.items()},
         keep_single_largest=(engine == "ct_bone_threshold"),
     )
-    cleaned_label_img.CopyInformation(raw_label_img)
 
-    # Persist cleaned labels.nii.gz
-    labels_path = case_dir / "labels.nii.gz"
-    sitk.WriteImage(cleaned_label_img, str(labels_path))
-
-    # 4. Measure anatomical structure metrics (volume, intensities, topology)
     if job_callback:
-        job_callback(85, "Calculating quantitative organ volumes and HU statistics...")
+        job_callback(85, "Calculating region volumes and intensity statistics...")
 
     spacing = cleaned_label_img.GetSpacing()
     voxel_volume_mm3 = float(spacing[0] * spacing[1] * spacing[2])
 
-    vol_arr = sitk.GetArrayViewFromImage(volume_img)
     lbl_arr = sitk.GetArrayViewFromImage(cleaned_label_img)
 
     structures: List[StructureReport] = []
     labels_meta_entries: List[Dict[str, Any]] = []
 
     for label_id, name in label_names.items():
-        if label_id == 0:
-            continue
-
         mask = lbl_arr == label_id
         voxel_count = int(np.sum(mask))
+        if voxel_count == 0:
+            continue
         volume_mm3 = float(voxel_count * voxel_volume_mm3)
-
-        if voxel_count > 0:
-            voxel_intensities = vol_arr[mask]
-            mean_intensity = float(np.mean(voxel_intensities))
-            std_intensity = float(np.std(voxel_intensities))
-        else:
-            mean_intensity = 0.0
-            std_intensity = 0.0
+        voxel_intensities = vol_arr[mask]
+        mean_intensity = float(np.mean(voxel_intensities, dtype=np.float64))
+        std_intensity = float(np.std(voxel_intensities, dtype=np.float64))
 
         color = get_canonical_structure_color(label_id)
         comp_count = max(1, topology_meta.get(label_id, {}).get("final_components", 1))
 
-        # Tissue composition for CT scans
         from app.core.analytics import compute_tissue_composition
-        is_ct = report.scan.modality == "CT"
-        tissue_comp = (
-            compute_tissue_composition(voxel_intensities)
-            if (is_ct and voxel_count > 0)
-            else None
-        )
+        tissue_comp = compute_tissue_composition(voxel_intensities) if acquisition.calibrated_hu else None
+        display_name = display_names.get(label_id)
 
         struct_report = StructureReport(
             id=int(label_id),
             name=name,
+            display_name=display_name,
             color=color,
             volume_mm3=round(volume_mm3, 2),
             surface_area_mm2=0.0,
@@ -680,52 +548,42 @@ def run_segmentation(
         labels_meta_entries.append({
             "id": int(label_id),
             "name": name,
+            "display_name": display_name,
             "color": color,
             "voxel_count": voxel_count,
             "volume_mm3": round(volume_mm3, 2),
             "topology_components": comp_count,
             "tissue_composition": tissue_comp,
-            "warnings": [w for w in topology_warnings if f"'{name}'" in w],
+            "warnings": [w for w in topology_warnings if f"'{display_name or name}'" in w],
         })
 
-    # Save labels_meta.json
+    if not structures:
+        raise SegmentationResultError("Segmentation found no foreground structures.", 422)
+
     labels_meta_payload: Dict[str, Any] = {
         "engine": engine,
+        "requested_engine": plan.requested_engine,
+        "task": plan.model_task[0] if plan.model_task else None,
         "device": actual_device,
         "device_used": actual_device,
         "structures": labels_meta_entries,
     }
-    if fallback_reason:
-        labels_meta_payload["fallback_reason"] = fallback_reason
+    if plan.fallback_reason:
+        labels_meta_payload["fallback_reason"] = plan.fallback_reason
 
-    labels_meta_file = case_dir / "labels_meta.json"
-    with open(labels_meta_file, "w") as f:
-        json.dump(labels_meta_payload, f, indent=2)
-
-    # Telemetry
     runtime_sec = round(time.time() - t0, 3)
-    try:
-        import torch
 
-        if torch.cuda.is_available():
-            peak_vram_mb = round(float(torch.cuda.max_memory_allocated() / (1024**2)), 1)
-    except Exception:
-        peak_vram_mb = None
-
-    # Status determination
-    if len(structures) == 0:
-        stage_status: StageStatus = "FAIL"
-    elif len(topology_warnings) > 0:
-        stage_status = "WARN"
-    else:
-        stage_status = "PASS"
-
-    # Update report
+    stage_status: StageStatus = "WARN" if topology_warnings else "PASS"
+    report.scan.modality = acquisition.modality
+    report.scan.intensity_unit = acquisition.intensity_unit
     report.segmentation.status = stage_status
     report.segmentation.model_used = engine
-    report.segmentation.fallback_reason = fallback_reason
+    report.segmentation.requested_engine = plan.requested_engine if plan.fallback_reason else None
+    report.segmentation.task = plan.model_task[0] if plan.model_task else None
+    report.segmentation.fallback_reason = plan.fallback_reason
     report.segmentation.runtime_sec = runtime_sec
-    report.segmentation.peak_vram_mb = peak_vram_mb
+    # The worker process does not observe an external model's allocator.
+    report.segmentation.peak_vram_mb = None
     report.segmentation.device = actual_device
     report.segmentation.device_used = actual_device
     report.segmentation.warnings = topology_warnings
@@ -740,8 +598,10 @@ def run_segmentation(
     else:
         report.status = "pass"
 
-    with open(report_file, "w") as f:
-        f.write(report.model_dump_json(indent=2))
+    report_json = report.model_dump_json(indent=2)
+    sitk.WriteImage(cleaned_label_img, str(case_dir / "labels.nii.gz"))
+    (case_dir / "labels_meta.json").write_text(json.dumps(labels_meta_payload, indent=2), encoding="utf-8")
+    (case_dir / "report.json").write_text(report_json, encoding="utf-8")
 
     if job_callback:
         job_callback(100, "Segmentation complete.")

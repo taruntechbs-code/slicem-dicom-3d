@@ -47,7 +47,7 @@ def test_phantom_mesh_and_analytics_end_to_end(tmp_path: Path):
     )
 
     # 2. Geometry correction & segmentation
-    analyze_dicom_series(raw_dir, case_dir, "TEST-MESH-PHANTOM")
+    analyze_dicom_series(raw_dir, case_dir, "TEST-MESH-PHANTOM", synthetic_phantom=True)
     iso_img, _ = correct_volume_geometry(case_dir, isotropic_spacing_mm=1.0)
     sitk.WriteImage(iso_img, str(case_dir / "volume_corrected.nii.gz"))
     run_segmentation(case_dir, engine="phantom_threshold")

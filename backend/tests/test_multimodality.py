@@ -225,13 +225,19 @@ def test_insufficient_geometry_rejection(tmp_path: Path):
     raw_dir.mkdir(parents=True, exist_ok=True)
 
     # Create 2 slices without ImagePositionPatient
+    study_uid, series_uid, frame_uid = (generate_uid() for _ in range(3))
     for i in range(2):
-        _create_synthetic_2d_dicom(
+        path = _create_synthetic_2d_dicom(
             raw_dir / f"slice_{i}.dcm",
-            modality="OT",  # Other
-            sop_class_uid="1.2.840.10008.5.1.4.1.1.7",  # Secondary Capture
+            modality="CT",
+            sop_class_uid="1.2.840.10008.5.1.4.1.1.2",  # CT Image Storage
             include_ipp=False,
         )
+        ds = pydicom.dcmread(path)
+        ds.StudyInstanceUID = study_uid
+        ds.SeriesInstanceUID = series_uid
+        ds.FrameOfReferenceUID = frame_uid
+        ds.save_as(path, enforce_file_format=True)
 
     case_dir = tmp_path / "case_insufficient"
     report = analyze_dicom_series(raw_dir, case_dir, "CASE-INSUFFICIENT-001")
@@ -379,7 +385,8 @@ def test_end_to_end_pt_volumetric_fallback_pipeline(tmp_path: Path):
     # In PT report, table header must be "Intensity" and not "Intensity (HU)"
     assert "Intensity" in full_pdf_text
     assert "Intensity (HU)" not in full_pdf_text
-    assert "High Uptake Region" in full_pdf_text
+    assert "High-intensity region" in full_pdf_text
+    assert "High Uptake Region" not in full_pdf_text
 
 
 def test_zip_upload_with_macosx_junk_and_pt_modality(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
