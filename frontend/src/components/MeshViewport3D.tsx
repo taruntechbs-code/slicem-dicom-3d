@@ -7,6 +7,25 @@ import { StructureReport } from '../types/case';
 import { api } from '../lib/api';
 import { getStructureColor } from '../lib/colors';
 
+function disposeMeshes(root: THREE.Object3D) {
+  const materials = new Set<THREE.Material>();
+  const geometries = new Set<THREE.BufferGeometry>();
+  const textures = new Set<THREE.Texture>();
+  root.traverse((node) => {
+    if (!(node instanceof THREE.Mesh)) return;
+    geometries.add(node.geometry);
+    for (const material of Array.isArray(node.material) ? node.material : [node.material]) {
+      materials.add(material);
+      for (const value of Object.values(material)) {
+        if (value instanceof THREE.Texture) textures.add(value);
+      }
+    }
+  });
+  textures.forEach((texture) => texture.dispose());
+  materials.forEach((material) => material.dispose());
+  geometries.forEach((geometry) => geometry.dispose());
+}
+
 /**
  * Viewer-only Taubin smoothing (iterations=2, lambda=0.5, mu=-0.53).
  * Softens stair-stepping on the displayed surface.
@@ -115,6 +134,11 @@ export const MeshViewport3D: React.FC<MeshViewport3DProps> = ({
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isSmoothed, setIsSmoothed] = useState<boolean>(true);
 
+  const selectedCallback = useRef(onSelectStructure);
+  selectedCallback.current = onSelectStructure;
+  const presentation = useRef({ isSmoothed, visibleStructures, selectedStructureId, structureOpacities, wireframe });
+  presentation.current = { isSmoothed, visibleStructures, selectedStructureId, structureOpacities, wireframe };
+
   // References for Three.js state
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
@@ -124,6 +148,30 @@ export const MeshViewport3D: React.FC<MeshViewport3DProps> = ({
   const gridRef = useRef<THREE.GridHelper | null>(null);
   const meshMapRef = useRef<Map<number, THREE.Object3D>>(new Map());
   const initialCamPosRef = useRef<{ pos: THREE.Vector3; target: THREE.Vector3 } | null>(null);
+
+  const showStructure = useCallback((object: THREE.Object3D, structure: StructureReport) => {
+    const state = presentation.current;
+    object.visible = state.visibleStructures[structure.id] ?? true;
+    const opacity = state.structureOpacities[structure.id] ?? 0.9;
+    const selected = state.selectedStructureId === structure.id;
+    const color = getStructureColor(structure);
+    object.traverse((node) => {
+      if (!(node instanceof THREE.Mesh)) return;
+      const materials = Array.isArray(node.material) ? node.material : [node.material];
+      for (const mat of materials as THREE.MeshStandardMaterial[]) {
+        mat.color.set(color);
+        if (mat.vertexColors || mat.transparent !== (opacity < 0.99)) mat.needsUpdate = true;
+        mat.vertexColors = false;
+        mat.roughness = 0.35;
+        mat.metalness = 0.15;
+        mat.wireframe = state.wireframe;
+        mat.opacity = opacity;
+        mat.transparent = opacity < 0.99;
+        mat.emissive.set(selected ? color : 0x000000);
+        mat.emissiveIntensity = selected ? 0.25 : 0;
+      }
+    });
+  }, []);
 
   // Frame and center camera on the bounding box of loaded meshes
   const frameScene = useCallback(() => {
@@ -269,7 +317,7 @@ export const MeshViewport3D: React.FC<MeshViewport3DProps> = ({
         let obj: THREE.Object3D | null = intersects[0].object;
         while (obj && obj !== meshesGroup) {
           if (obj.userData && typeof obj.userData.structureId === 'number') {
-            onSelectStructure(obj.userData.structureId);
+            selectedCallback.current(obj.userData.structureId);
             return;
           }
           obj = obj.parent;
@@ -284,85 +332,67 @@ export const MeshViewport3D: React.FC<MeshViewport3DProps> = ({
       renderer.domElement.removeEventListener('click', handleClick);
       cancelAnimationFrame(animationFrameId);
       controls.dispose();
+      gridRef.current?.dispose();
       renderer.dispose();
+      sceneRef.current = null;
+      meshesGroupRef.current = null;
+      gridRef.current = null;
       if (renderer.domElement && container.contains(renderer.domElement)) {
         container.removeChild(renderer.domElement);
       }
     };
-  }, [onSelectStructure]);
+  }, []);
 
   // Load structure GLTF meshes
   useEffect(() => {
     if (!sceneRef.current || !meshesGroupRef.current) return;
 
     const meshesGroup = meshesGroupRef.current;
-    while (meshesGroup.children.length > 0) {
-      meshesGroup.remove(meshesGroup.children[0]);
-    }
-    meshMapRef.current.clear();
-
-    const structuresWithMesh = structures.filter((s) => s.mesh_files && s.mesh_files.glb);
+    const structuresWithMesh = structures.filter((s) => s.mesh_files?.glb);
     if (structuresWithMesh.length === 0) {
       setIsLoading(false);
       return;
     }
-
     setIsLoading(true);
-
+    let active = true;
+    let remaining = structuresWithMesh.length;
     const loader = new GLTFLoader();
-    let loadedCount = 0;
+    const settled = () => {
+      if (active && --remaining === 0) {
+        setIsLoading(false);
+        frameScene();
+      }
+    };
 
     structuresWithMesh.forEach((st) => {
-      const glbUrl = api.getMeshAssetUrl(caseId, st.mesh_files.glb);
-
-      loader.load(
-        glbUrl,
-        (gltf) => {
-          const rootObj = gltf.scene;
-          rootObj.userData = { structureId: st.id, name: st.name };
-          const hexColor = getStructureColor(st);
-          const threeColor = new THREE.Color(hexColor);
-
-          rootObj.traverse((child) => {
-            if ((child as THREE.Mesh).isMesh) {
-              const mesh = child as THREE.Mesh;
-              child.userData = { structureId: st.id };
-              if (mesh.geometry) {
-                applyTaubinSmoothingToGeometry(mesh.geometry, isSmoothed);
-              }
-              if (mesh.material) {
-                const mat = (mesh.material as THREE.Material).clone() as THREE.MeshStandardMaterial;
-                mat.color = threeColor;
-                mat.vertexColors = false;
-                mat.transparent = true;
-                mat.roughness = 0.35;
-                mat.metalness = 0.15;
-                mesh.material = mat;
-              }
-            }
-          });
-
-          meshesGroup.add(rootObj);
-          meshMapRef.current.set(st.id, rootObj);
-
-          loadedCount += 1;
-          if (loadedCount === structuresWithMesh.length) {
-            setIsLoading(false);
-            frameScene();
-          }
-        },
-        undefined,
-        (err) => {
-          console.warn(`Failed to load mesh for ${st.name}:`, err);
-          loadedCount += 1;
-          if (loadedCount === structuresWithMesh.length) {
-            setIsLoading(false);
-            frameScene();
-          }
+      loader.load(api.getMeshAssetUrl(caseId, st.mesh_files.glb), (gltf) => {
+        const root = gltf.scene;
+        if (!active) {
+          disposeMeshes(root);
+          return;
         }
-      );
+        root.userData = {structureId: st.id, name: st.name};
+        root.traverse((node) => {
+          if (node instanceof THREE.Mesh) {
+            node.userData.structureId = st.id;
+            applyTaubinSmoothingToGeometry(node.geometry, presentation.current.isSmoothed);
+          }
+        });
+        showStructure(root, st);
+        meshesGroup.add(root);
+        meshMapRef.current.set(st.id, root);
+        settled();
+      }, undefined, settled);
     });
-  }, [caseId, structures, frameScene, isSmoothed]);
+    return () => {
+      active = false;
+      for (const root of [...meshesGroup.children]) {
+        disposeMeshes(root);
+        meshesGroup.remove(root);
+      }
+      meshMapRef.current.clear();
+    };
+  }, [caseId, structures, frameScene, showStructure]);
 
   // Apply Taubin smoothing / raw vertex restore when toggle changes
   useEffect(() => {
@@ -377,43 +407,13 @@ export const MeshViewport3D: React.FC<MeshViewport3DProps> = ({
     });
   }, [isSmoothed]);
 
-  // Update visibility, opacity, wireframe, and highlight when props change
+  // Update loaded meshes in place without refetching the case assets.
   useEffect(() => {
-    meshMapRef.current.forEach((obj, stId) => {
-      const isVisible = visibleStructures[stId] ?? true;
-      const opacity = structureOpacities[stId] ?? 0.9;
-      const isSelected = selectedStructureId === stId;
-      const stObj = structures.find((s) => s.id === stId);
-      const hexColor = stObj ? getStructureColor(stObj) : getStructureColor(stId);
-
-      obj.visible = isVisible;
-
-      obj.traverse((child) => {
-        if ((child as THREE.Mesh).isMesh) {
-          const mesh = child as THREE.Mesh;
-          const mat = mesh.material as THREE.MeshStandardMaterial;
-          if (mat) {
-            mat.wireframe = wireframe;
-            mat.opacity = isVisible ? opacity : 0.0;
-            mat.transparent = opacity < 0.99;
-
-            // Maintain canonical color
-            mat.color = new THREE.Color(hexColor);
-            mat.vertexColors = false;
-
-            // Highlight selected organ in its own color without hue distortion
-            if (isSelected) {
-              mat.emissive = new THREE.Color(hexColor);
-              mat.emissiveIntensity = 0.25;
-            } else {
-              mat.emissive = new THREE.Color(0x000000);
-              mat.emissiveIntensity = 0.0;
-            }
-          }
-        }
-      });
-    });
-  }, [visibleStructures, structureOpacities, wireframe, selectedStructureId, structures]);
+    for (const structure of structures) {
+      const root = meshMapRef.current.get(structure.id);
+      if (root) showStructure(root, structure);
+    }
+  }, [structures, visibleStructures, structureOpacities, wireframe, selectedStructureId, showStructure]);
 
   return (
     <div className="relative w-full h-full min-h-[420px] rounded-2xl overflow-hidden bg-black border border-white/[0.08] flex items-center justify-center">

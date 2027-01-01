@@ -91,3 +91,14 @@ def test_running_case_does_not_allow_competing_work(tmp_path, monkeypatch):
         assert client.post(f"/api/cases/{case.name}/segment").status_code == 409
         assert client.get(f"/api/cases/{case.name}/segment/status").json()["job_status"]["status"] == "running"
     assert client.get(f"/api/cases/{case.name}/segment/status").json()["job_status"]["status"] == "failed"
+
+
+def test_completed_job_reads_report_under_shared_lock(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "WORKSPACE_DIR", tmp_path)
+    case, _ = make_case(tmp_path)
+    client = TestClient(app)
+    endpoint = f"/api/cases/{case.name}/segment/status"
+    case_storage.write_job(case, {"status": "completed", "progress": 100})
+    with case_storage.lock_case(case, exclusive=True):
+        assert client.get(endpoint).status_code == 409
+    assert client.get(endpoint).json()["report"]["case_id"] == case.name

@@ -108,6 +108,7 @@ export const api = {
    * Calls GET /api/health
    */
   getHealth: (): Promise<HealthResponse> => fetchJson<HealthResponse>('/api/health'),
+  getCapabilities: (): Promise<{ accepts_dicom_uploads: boolean }> => fetchJson('/api/capabilities'),
 
   /**
    * Scan workspace/ and return all valid CaseReports.

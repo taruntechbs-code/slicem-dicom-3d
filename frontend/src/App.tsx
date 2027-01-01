@@ -71,8 +71,25 @@ export const App: React.FC = () => {
   const [cases, setCases] = useState<CaseReport[]>([]);
   const [activeCase, setActiveCase] = useState<CaseReport>(FALLBACK_DEMO_CASE);
   const [frontageLoadingPreset, setFrontageLoadingPreset] = useState<string | null>(null);
+  const [presetError, setPresetError] = useState<DiagnosticError | null>(null);
+  const [acceptsUploads, setAcceptsUploads] = useState<boolean | null>(null);
   const ingestionFailed = activeCase.geometry.status === 'FAIL';
-  const currentStep = ingestionFailed ? Math.min(selectedStep, 2) : selectedStep;
+  const maxStep = activeCase.case_id === FALLBACK_DEMO_CASE.case_id ? 1
+    : ingestionFailed ? 2
+    : activeCase.segmentation.status === 'PASS' || activeCase.segmentation.status === 'WARN' ? 5
+    : activeCase.motion.status === 'PENDING' ? 3 : 4;
+  const currentStep = Math.min(selectedStep, maxStep);
+
+  useEffect(() => {
+    if (isBackendConnected) {
+      api.getCapabilities().then((value) => setAcceptsUploads(value.accepts_dicom_uploads)).catch(() => {});
+    }
+  }, [isBackendConnected]);
+
+  const updateCase = useCallback((updated: CaseReport) => {
+    setActiveCase((current) => current.case_id === updated.case_id ? updated : current);
+    setCases((current) => current.map((entry) => entry.case_id === updated.case_id ? updated : entry));
+  }, []);
 
   // Poll backend health
   const checkHealth = useCallback(async () => {
@@ -115,18 +132,20 @@ export const App: React.FC = () => {
       const exists = prev.some((c) => c.case_id === newCase.case_id);
       return exists ? prev.map((c) => (c.case_id === newCase.case_id ? newCase : c)) : [newCase, ...prev];
     });
-    setCurrentStep(2);
+    setCurrentStep(newCase.structures.some((structure) => structure.mesh_files.glb) ? 5 : 2);
+    setPresetError(null);
     setAppMode('pipeline');
   };
 
   const handleLoadPresetFromFrontage = async (slug: string) => {
+    if (frontageLoadingPreset) return;
+    setPresetError(null);
     setFrontageLoadingPreset(slug);
     try {
       const newCase = await api.loadPreset(slug);
       handleCaseCreatedOrSelected(newCase);
     } catch (err: unknown) {
-      console.error(`Failed to load preset '${slug}' from frontage:`, err);
-      // Fallback to pipeline Step 1 so the user gets the structured diagnostic card & auto-retry
+      setPresetError(parseUploadError(err));
       setAppMode('pipeline');
       setCurrentStep(1);
     } finally {
@@ -252,7 +271,7 @@ export const App: React.FC = () => {
                   <h2 id="stepper-title" className="sr-only">
                     Pipeline Progress
                   </h2>
-                  <Stepper currentStep={currentStep} onSelectStep={setCurrentStep} maxStep={ingestionFailed ? 2 : 5} />
+                  <Stepper currentStep={currentStep} onSelectStep={setCurrentStep} maxStep={maxStep} />
                 </section>
 
                 {/* Live Pipeline Execution Progress Strip */}
@@ -306,7 +325,9 @@ export const App: React.FC = () => {
                     <LoadStepView
                       activeCase={activeCase}
                       cases={cases}
-                      onSelectCase={setActiveCase}
+                      onSelectCase={handleCaseCreatedOrSelected}
+                      initialError={presetError}
+                      acceptsUploads={acceptsUploads}
                       onCaseCreated={handleCaseCreatedOrSelected}
                     />
                   )}
@@ -318,37 +339,25 @@ export const App: React.FC = () => {
                   )}
                   {currentStep === 3 && (
                     <CorrectStepView
+                      key={activeCase.case_id}
                       activeCase={activeCase}
-                      onCaseUpdated={(updated) => {
-                        setActiveCase(updated);
-                        setCases((prev) =>
-                          prev.map((c) => (c.case_id === updated.case_id ? updated : c))
-                        );
-                      }}
+                      onCaseUpdated={updateCase}
                       onProceedToSegment={() => setCurrentStep(4)}
                     />
                   )}
                   {currentStep === 4 && (
                     <SegmentStepView
+                      key={activeCase.case_id}
                       activeCase={activeCase}
-                      onCaseUpdated={(updated) => {
-                        setActiveCase(updated);
-                        setCases((prev) =>
-                          prev.map((c) => (c.case_id === updated.case_id ? updated : c))
-                        );
-                      }}
+                      onCaseUpdated={updateCase}
                       onProceedToExport={() => setCurrentStep(5)}
                     />
                   )}
                   {currentStep === 5 && (
                     <InspectStep
+                      key={activeCase.case_id}
                       activeCase={activeCase}
-                      onCaseUpdated={(updated) => {
-                        setActiveCase(updated);
-                        setCases((prev) =>
-                          prev.map((c) => (c.case_id === updated.case_id ? updated : c))
-                        );
-                      }}
+                      onCaseUpdated={updateCase}
                     />
                   )}
                 </div>
@@ -435,16 +444,20 @@ interface LoadStepViewProps {
   cases: CaseReport[];
   onSelectCase: (c: CaseReport) => void;
   onCaseCreated: (c: CaseReport) => void;
+  initialError: DiagnosticError | null;
+  acceptsUploads: boolean | null;
 }
 
 const LoadStepView: React.FC<LoadStepViewProps> = ({
   cases,
   onSelectCase,
   onCaseCreated,
+  initialError,
+  acceptsUploads,
 }) => {
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
   const [isUploading, setIsUploading] = useState<boolean>(false);
-  const [diagnosticError, setDiagnosticError] = useState<DiagnosticError | null>(null);
+  const [diagnosticError, setDiagnosticError] = useState<DiagnosticError | null>(initialError);
   const [retryCountdown, setRetryCountdown] = useState<number | null>(null);
   const [elapsedSec, setElapsedSec] = useState<number>(0);
   const [presets, setPresets] = useState<PresetMeta[]>([]);
@@ -541,7 +554,7 @@ const LoadStepView: React.FC<LoadStepViewProps> = ({
   };
 
   const handleFileUpload = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
+    if (acceptsUploads === false || isUploading || !files || files.length === 0) return;
     setIsUploading(true);
     setDiagnosticError(null);
     setRetryCountdown(null);
@@ -582,19 +595,19 @@ const LoadStepView: React.FC<LoadStepViewProps> = ({
         ) : (
           <>
             <button
-              onClick={() => handleLoadPreset('synthetic_sphere_clean')}
+              onClick={() => handleLoadPreset('clean-sphere')}
               className="rounded-full bg-[#1C1C1E] hover:bg-[#2C2C2E] border border-white/[0.08] px-4 py-1.5 text-xs font-medium text-[#F5F5F7] transition-all"
             >
               Clean Sphere
             </button>
             <button
-              onClick={() => handleLoadPreset('synthetic_sphere_tilt_12deg')}
+              onClick={() => handleLoadPreset('tilted-12deg')}
               className="rounded-full bg-[#1C1C1E] hover:bg-[#2C2C2E] border border-white/[0.08] px-4 py-1.5 text-xs font-medium text-[#F5F5F7] transition-all"
             >
               12° Tilt
             </button>
             <button
-              onClick={() => handleLoadPreset('synthetic_sphere_motion_5mm')}
+              onClick={() => handleLoadPreset('motion-5mm')}
               className="rounded-full bg-[#1C1C1E] hover:bg-[#2C2C2E] border border-white/[0.08] px-4 py-1.5 text-xs font-medium text-[#F5F5F7] transition-all"
             >
               5 mm Motion
@@ -656,7 +669,8 @@ const LoadStepView: React.FC<LoadStepViewProps> = ({
         />
 
         <div
-          onClick={() => fileInputRef.current?.click()}
+          onClick={() => { if (acceptsUploads !== false && !isUploading) fileInputRef.current?.click(); }}
+          aria-disabled={acceptsUploads === false || isUploading}
           onDragOver={(e) => e.preventDefault()}
           onDrop={(e) => {
             e.preventDefault();
@@ -673,10 +687,11 @@ const LoadStepView: React.FC<LoadStepViewProps> = ({
           </div>
           <div>
             <span className="text-sm font-medium text-[#F5F5F7] block">
-              {isUploading ? `Ingesting DICOM series (${elapsedSec}s)...` : 'Drop DICOM series (.dcm, .zip) or browse'}
+              {acceptsUploads === false ? 'Public workspace uses synthetic cases'
+                : isUploading ? `Ingesting DICOM series (${elapsedSec}s)...` : 'Drop DICOM series (.dcm, .zip) or browse'}
             </span>
             <span className="text-xs text-[#86868B] mt-1 block">
-              CT or MRI studies with physical patient coordinates
+              {acceptsUploads === false ? 'Choose a demo or generate a phantom' : 'Use de-identified studies with physical patient coordinates'}
             </span>
           </div>
         </div>
@@ -1049,7 +1064,7 @@ const CorrectStepView: React.FC<CorrectStepViewProps> = ({
   // SVG Bar Chart Data
   const initialShifts = m.per_slice_initial_shift_mm || [];
   const residualShifts = m.per_slice_residual_shift_mm || [];
-  const thresholdMm = g.isotropic_spacing_mm || isotropicSpacing || 1.0;
+  const thresholdMm = g.isotropic_spacing_mm ?? isotropicSpacing;
 
   const svgW = 680;
   const svgH = 120;
@@ -1243,14 +1258,14 @@ const CorrectStepView: React.FC<CorrectStepViewProps> = ({
       </div>
 
       {/* Residual Shift Summary & Clean SVG Bar Chart (Rendered ONLY after correction runs) */}
-      {m.applied && (
+      {(m.applied || m.residual_metric) && (
         <div className="p-4 rounded-2xl bg-[#1C1C1E] border border-white/[0.08] space-y-3">
           <div className="flex items-center justify-between text-xs">
-            <span className="text-[#86868B] font-medium">Motion Residual Shifts</span>
+            <span className="text-[#86868B] font-medium">{m.residual_metric === 'synthetic_vector_error' ? 'Synthetic Motion Error' : 'Estimated Motion Residual'}</span>
             <span className="font-mono tabular-nums text-xs">
               Max Residual:{' '}
               <strong className={m.flagged ? 'text-[#FF453A]' : 'text-[#30D158]'}>
-                {m.max_residual_shift_mm !== null ? `${m.max_residual_shift_mm.toFixed(3)} mm` : '0.000 mm'}
+                {m.max_residual_shift_mm !== null ? `${m.max_residual_shift_mm.toFixed(3)} mm` : 'Unavailable'}
               </strong>{' '}
               (Limit: {thresholdMm.toFixed(1)} mm)
             </span>
@@ -1397,37 +1412,63 @@ const SegmentStepView: React.FC<SegmentStepViewProps> = ({
     setImageError(false);
   }, [sliceIndex, axis, opacity, visibleIds, segVersion]);
 
-  // Polling for async background segmentation
+  // Recover an existing job when the operator returns to this step.
   useEffect(() => {
-    let intervalId: ReturnType<typeof setInterval> | null = null;
-    if (isRunning) {
-      intervalId = setInterval(async () => {
-        try {
-          const res = await api.getSegmentationStatus(activeCase.case_id);
-          const job = res.job_status;
-          setProgressPercent(job.progress || 0);
-          setProgressMessage(job.message || 'Processing segmentation...');
+    let active = true;
+    api.getSegmentationStatus(activeCase.case_id).then(({ job_status, report }) => {
+      if (!active) return;
+      if (job_status.status === 'queued' || job_status.status === 'running') {
+        setProgressPercent(job_status.progress);
+        setProgressMessage(job_status.message);
+        setIsRunning(true);
+      } else if (job_status.status === 'completed' && report) {
+        onCaseUpdated(report);
+      } else if (job_status.status === 'failed') {
+        setErrorMessage(job_status.error || job_status.message);
+      }
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [activeCase.case_id, onCaseUpdated]);
 
-          if (job.status === 'completed') {
-            setIsRunning(false);
-            setProgressPercent(100);
-            setSegVersion(Date.now());
-            setImageError(false);
-            if (res.report) {
-              onCaseUpdated(res.report);
-              if (res.report.structures && res.report.structures.length > 0) {
-                setVisibleIds(res.report.structures.map((st) => st.id));
-              }
-            }
-          } else if (job.status === 'failed') {
-            setIsRunning(false);
-            setErrorMessage(job.error || job.message || 'Segmentation job failed');
-          }
-        } catch { }
-      }, 1000);
-    }
+  useEffect(() => {
+    if (!isRunning) return;
+    let active = true;
+    let failures = 0;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      try {
+        const res = await api.getSegmentationStatus(activeCase.case_id);
+        if (!active) return;
+        failures = 0;
+        const job = res.job_status;
+        setProgressPercent(job.progress);
+        setProgressMessage(job.message);
+        if (job.status === 'completed') {
+          setIsRunning(false);
+          setSegVersion(Date.now());
+          setImageError(false);
+          if (res.report) onCaseUpdated(res.report);
+          return;
+        }
+        if (job.status === 'failed' || job.status === 'idle') {
+          setIsRunning(false);
+          setErrorMessage(job.error || job.message || 'Segmentation stopped.');
+          return;
+        }
+      } catch {
+        if (!active) return;
+        if (++failures >= 3) {
+          setIsRunning(false);
+          setErrorMessage('Could not check the segmentation job. Reopen this step to reconnect.');
+          return;
+        }
+      }
+      timer = setTimeout(poll, 1000);
+    };
+    timer = setTimeout(poll, 1000);
     return () => {
-      if (intervalId) clearInterval(intervalId);
+      active = false;
+      clearTimeout(timer);
     };
   }, [isRunning, activeCase.case_id, onCaseUpdated]);
 

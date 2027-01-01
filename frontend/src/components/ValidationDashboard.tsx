@@ -280,6 +280,23 @@ export const ValidationDashboard: React.FC = () => {
                     </tr>
                   );
                 })}
+                {currentSummary.cases?.filter((entry) => (
+                  entry.status === 'rejected' || entry.status === 'processing_failed'
+                )).map((entry) => (
+                  <tr key={entry.case_id} className="hover:bg-[#141416]/60 transition-colors">
+                    <td className="py-3 px-3">
+                      <div className="font-medium text-[#F5F5F7]">{entry.case_name}</div>
+                      <div className="text-[10px] font-mono text-[#86868B]">{entry.case_id}</div>
+                    </td>
+                    <td colSpan={6} className="py-3 px-3 text-[#86868B]">
+                      {entry.status === 'rejected' ? 'Rejected' : 'Processing failed'}
+                      {entry.error_code && ` (${entry.error_code.replace(/_/g, ' ')})`}
+                    </td>
+                    <td className="py-3 px-3 text-center">
+                      <StatusBadge status="FAIL" size="sm" />
+                    </td>
+                  </tr>
+                ))}
               </tbody>
             </table>
           </div>

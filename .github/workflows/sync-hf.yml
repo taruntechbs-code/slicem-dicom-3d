@@ -10,6 +10,15 @@ on:
       - 'requirements.txt'
       - 'Dockerfile'
       - 'README.md'
+      - '.github/workflows/sync-hf.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: slicem-hugging-face-main
+  cancel-in-progress: false
 
 jobs:
   sync-to-hub:
@@ -20,13 +29,21 @@ jobs:
         with:
           fetch-depth: 0
           lfs: true
+          persist-credentials: false
 
       - name: Push to Hugging Face Space
+        if: github.ref == 'refs/heads/main'
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          GIT_TERMINAL_PROMPT: '0'
         run: |
           if [ -z "$HF_TOKEN" ]; then
-            echo "HF_TOKEN secret is not set, skipping sync to Hugging Face Spaces."
-            exit 0
+            echo "::error::HF_TOKEN is required to synchronize the Space."
+            exit 1
           fi
-          git push --force https://tarun00000007:$HF_TOKEN@huggingface.co/spaces/tarun00000007/slicem-api main:main
+          auth=$(printf '%s' "tarun00000007:$HF_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0=http.https://huggingface.co/.extraheader
+          export GIT_CONFIG_VALUE_0="Authorization: Basic $auth"
+          git push https://huggingface.co/spaces/tarun00000007/slicem-api HEAD:refs/heads/main

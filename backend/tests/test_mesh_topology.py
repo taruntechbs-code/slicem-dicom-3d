@@ -445,3 +445,22 @@ def test_legacy_report_stays_readable_without_verification_claim(tmp_path):
     assert "10.00" not in text and "<1%" not in text
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
         MeshValidationReport.model_validate({"validation_status": "passed", "unrecognized": True})
+
+
+def test_pdf_displays_provisional_volume_and_synthetic_motion_warning(tmp_path):
+    from app.core.reporting import generate_case_pdf
+    from app.models.schemas import MotionReport
+
+    case, _ = _synthetic_case(tmp_path)
+    report = compute_structure_analytics(case, meshing.generate_structure_meshes(case))
+    structure, = report.structures
+    assert structure.mesh_validation.volume_measurement_status == "provisional"
+    report.motion = MotionReport(
+        status="WARN", applied=True, flagged=True, method="robust",
+        residual_metric="synthetic_vector_error", max_residual_shift_mm=1.0791,
+    )
+    (case / "report.json").write_text(report.model_dump_json())
+    text = _pdf_text(generate_case_pdf(case))
+    assert f"(Est. {structure.volume_mm3 / 1000:,.2f})" in text
+    assert "(Max Synthetic Vector Error)" in text
+    assert "(1.08 mm)" in text and "(WARN)" in text

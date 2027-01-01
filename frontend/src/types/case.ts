@@ -32,6 +32,9 @@ export interface GeometryReport {
 export interface MotionReport {
   status: StageStatus;
   applied: boolean;
+  method?: string | null;
+  residual_metric?: string | null;
+  evaluated_slices?: number | null;
   per_slice_initial_shift_mm: number[];
   per_slice_residual_shift_mm: number[];
   max_residual_shift_mm: number | null;

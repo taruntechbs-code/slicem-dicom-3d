@@ -44,6 +44,12 @@ export interface BenchmarkRunSummary {
   passed_cases: number;
   overall_pass_rate: number;
   rows: BenchmarkRow[];
+  cases?: {
+    case_id: string;
+    case_name: string;
+    status: string;
+    error_code: string | null;
+  }[];
   misses_summary: BenchmarkMissSummary[];
 }
 

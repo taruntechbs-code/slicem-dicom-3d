@@ -695,28 +695,21 @@ def get_segmentation_status(case_id: str) -> Dict[str, Any]:
             detail=f"Case '{case_id}' not found",
         )
 
-    job_data = _get_segment_job(case_dir)
     report_data = None
-    if (case_dir / JOURNAL).exists():
-        raise HTTPException(status_code=409, detail="Case publication was interrupted.")
-    if job_data.get("status") in {"queued", "running"}:
-        try:
-            with lock_case(case_dir, exclusive=False):
-                job_data = _get_segment_job(case_dir)
-                if job_data.get("status") in {"queued", "running"}:
-                    message = "The previous segmentation worker stopped. Start segmentation again."
-                    job_data = {**job_data, "status": "failed", "message": message, "error": message}
-        except CaseBusy:
-            pass
-
-    if job_data.get("status") == "completed":
-        report_file = case_dir / "report.json"
-        if report_file.is_file():
-            try:
-                with open(report_file, "r", encoding="utf-8") as f:
-                    report_data = json.load(f)
-            except Exception:
-                pass
+    try:
+        with lock_case(case_dir, exclusive=False):
+            job_data = _get_segment_job(case_dir)
+            if job_data.get("status") in {"queued", "running"}:
+                message = "The previous segmentation worker stopped. Start segmentation again."
+                job_data = {**job_data, "status": "failed", "message": message, "error": message}
+            if job_data.get("status") == "completed":
+                report_data = json.loads((case_dir / REPORT).read_text(encoding="utf-8"))
+    except CaseBusy as exc:
+        job_data = _get_segment_job(case_dir)
+        if (case_dir / JOURNAL).exists() or job_data.get("status") not in {"queued", "running"}:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail="The completed segmentation report is unavailable.") from exc
 
     return {
         "case_id": case_id,

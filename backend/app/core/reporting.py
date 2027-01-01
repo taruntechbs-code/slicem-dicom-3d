@@ -490,7 +490,8 @@ def generate_case_pdf(case_dir: Path, *, save: bool = True) -> bytes:
     tile_gap = 3.0
     tile_w = (CONTENT_WIDTH - (tile_gap * 3)) / 4.0  # 43.25 mm
 
-    total_time = sum(report.stage_timings_sec.values()) if report.stage_timings_sec else (report.segmentation.runtime_sec or 0.0)
+    total_time = sum(report.stage_timings_sec.values()) if report.stage_timings_sec else report.segmentation.runtime_sec
+    grid_spacing = report.geometry.isotropic_spacing_mm
 
     tilt_val = f"{report.geometry.gantry_tilt_deg:.1f} deg"
     if abs(report.geometry.gantry_tilt_deg) > 0.5:
@@ -501,8 +502,8 @@ def generate_case_pdf(case_dir: Path, *, save: bool = True) -> bytes:
     kpis = [
         ("MODALITY & SLICES", f"{report.scan.modality} | {report.scan.slice_count} slices"),
         ("GANTRY DETECTOR TILT", tilt_val),
-        ("ISOTROPIC VOXEL GRID", f"{report.geometry.isotropic_spacing_mm or 1.0:.2f} mm3"),
-        ("PIPELINE RUNTIME", f"{total_time:.2f} s"),
+        ("ISOTROPIC VOXEL GRID", f"{grid_spacing:.2f} mm" if grid_spacing is not None else "N/A"),
+        ("PIPELINE RUNTIME", f"{total_time:.2f} s" if total_time is not None else "N/A"),
     ]
 
     for idx, (label, val) in enumerate(kpis):
@@ -538,10 +539,14 @@ def generate_case_pdf(case_dir: Path, *, save: bool = True) -> bytes:
 
     missing_count = len(report.geometry.missing_slice_indices)
     missing_slice_label = f"{missing_count} detected ({'Continuous' if missing_count == 0 else 'Gaps present'})"
+    measured_spacing = report.geometry.measured_spacing_mm
+    declared_spacing = report.scan.declared_thickness_mm
+    measured_z = f"{measured_spacing:.2f} mm" if measured_spacing is not None else "N/A"
+    declared_z = f"{declared_spacing:.2f} mm" if declared_spacing is not None else "N/A"
 
     geom_items = [
         ("In-Plane Pixel Spacing", f"{report.scan.pixel_spacing_mm[0]:.2f} x {report.scan.pixel_spacing_mm[1]:.2f} mm"),
-        ("Measured vs Declared Z", f"{report.geometry.measured_spacing_mm or 0.0:.2f} mm (decl. {report.scan.declared_thickness_mm or 0.0:.2f} mm)"),
+        ("Measured vs Declared Z", f"{measured_z} (decl. {declared_z})"),
         ("Slice Spacing Mismatch", spacing_mismatch_label),
         ("Patient Slice Ordering", "IPP projection sorted" if report.geometry.slices_reordered else "Monotonic (Preserved)"),
         ("Missing Slice Gaps", missing_slice_label),
@@ -549,14 +554,21 @@ def generate_case_pdf(case_dir: Path, *, save: bool = True) -> bytes:
     ]
 
     # Processing & Segmentation Telemetry
-    if report.motion.applied:
-        mot_applied_str = "Applied (2D-3D SVR)"
-        max_shift_str = f"{report.motion.max_residual_shift_mm:.2f} mm" if report.motion.max_residual_shift_mm is not None else "N/A"
-        mot_status_str = "FLAGGED (> 1.0 mm)" if report.motion.flagged else "PASS (sub-mm stable)"
-    else:
-        mot_applied_str = "Skipped (CT default)"
-        max_shift_str = "N/A"
-        mot_status_str = "Skipped"
+    motion = report.motion
+    method = {"robust": "Robust trajectory", "sequential": "Sequential registration"}.get(motion.method)
+    motion_applied = "Applied" if motion.applied else "No shifts applied"
+    if method:
+        motion_applied = f"{motion_applied} / {method}"
+    residual_label = {
+        "synthetic_vector_error": "Max Synthetic Vector Error",
+        "synthetic_magnitude_difference": "Max Shift Magnitude Error",
+        "trajectory_estimate": "Max Trajectory Estimate",
+    }.get(motion.residual_metric, "Max Residual Estimate")
+    residual = motion.max_residual_shift_mm
+    max_shift_str = f"{residual:.2f} mm" if residual is not None else "N/A"
+    mot_status_str = motion.status
+    if residual is None and motion.status != "PENDING":
+        mot_status_str = "WARN / Unmeasured" if motion.flagged else "Unmeasured"
 
     # Compute Device / Peak Memory
     seg_device = getattr(report.segmentation, "device", None) or getattr(report.segmentation, "device_used", None)
@@ -575,20 +587,23 @@ def generate_case_pdf(case_dir: Path, *, save: bool = True) -> bytes:
     elif seg_device == "gpu" or (report.segmentation.peak_vram_mb is not None and report.segmentation.peak_vram_mb > 0):
         vram = report.segmentation.peak_vram_mb
         device_str = f"CUDA GPU ({vram:.0f} MB VRAM)" if (vram is not None and vram > 0) else "CUDA GPU"
-    else:
+    elif seg_device == "cpu":
         device_str = "CPU / Unified Memory"
+    else:
+        device_str = seg_device or "N/A"
 
     struct_count = len(report.structures)
     struct_count_str = f"{struct_count} structure" if struct_count == 1 else f"{struct_count} structures"
+    runtime = report.segmentation.runtime_sec
 
     proc_items = [
-        ("Motion SVR Registration", mot_applied_str),
-        ("Max Residual Displacement", max_shift_str),
+        ("Motion Correction", motion_applied),
+        (residual_label, max_shift_str),
         ("Motion Verification Status", mot_status_str),
         ("Segmentation Engine", _humanize_engine_name(report.segmentation.model_used)),
-        ("Inference Wall-Clock", f"{report.segmentation.runtime_sec or 0.0:.2f} s"),
+        ("Inference Wall-Clock", f"{runtime:.2f} s" if runtime is not None else "N/A"),
         ("Compute Execution Device", device_str),
-        ("Extracted Anatomical Solids", struct_count_str),
+        ("Segmented Structures", struct_count_str),
     ]
 
     # Pre-check if Left Card has a multi-line warning reason
@@ -798,7 +813,7 @@ def generate_case_pdf(case_dir: Path, *, save: bool = True) -> bytes:
 
             validation = st.mesh_validation
             vol_str = (
-                f"~{st.volume_mm3 / 1000.0:,.2f}"
+                f"Est. {st.volume_mm3 / 1000.0:,.2f}"
                 if validation and validation.volume_measurement_status == "provisional" and st.volume_mm3 is not None
                 else "N/A"
             )
@@ -871,7 +886,7 @@ def generate_case_pdf(case_dir: Path, *, save: bool = True) -> bytes:
         pdf.cell(
             CONTENT_WIDTH,
             3.0,
-            "* ~ indicates provisional mesh volume. Voxel volume may differ. N/C means not checked. Self-intersection was not checked.",
+            "* Est. indicates provisional mesh volume. Voxel volume may differ. N/C means not checked. Self-intersection was not checked.",
             align="L",
         )
         curr_y += 4.2

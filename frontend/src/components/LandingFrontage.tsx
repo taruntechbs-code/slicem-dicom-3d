@@ -1227,7 +1227,7 @@ export const LandingFrontage: React.FC<LandingFrontageProps> = ({
         <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
           {/* Preset 1: Clean Sphere Phantom */}
           <div
-            onClick={() => onLoadPreset('synthetic_sphere_clean')}
+            onClick={() => onLoadPreset('clean-sphere')}
             className="group relative rounded-[28px] bg-[#121214] border border-white/[0.08] hover:border-white/[0.18] p-6 sm:p-7 transition-all duration-300 hover:-translate-y-1 cursor-pointer flex flex-col justify-between overflow-hidden shadow-[0_4px_24px_rgba(0,0,0,0.4)] hover:shadow-[0_12px_36px_rgba(0,0,0,0.6)] space-y-6 before:absolute before:inset-x-0 before:top-0 before:h-px before:bg-gradient-to-r before:from-transparent before:via-white/15 before:to-transparent"
           >
             <div>
@@ -1310,7 +1310,7 @@ export const LandingFrontage: React.FC<LandingFrontageProps> = ({
 
             {/* Link */}
             <div className="flex items-center gap-1.5 text-xs text-[#2997FF] group-hover:text-[#52aaff] transition-colors font-medium pt-3 border-t border-white/[0.04]">
-              {loadingPresetSlug === 'synthetic_sphere_clean' ? (
+              {loadingPresetSlug === 'clean-sphere' ? (
                 <>
                   <Loader2 className="w-3.5 h-3.5 animate-spin text-[#30D158]" />
                   <span>Loading study...</span>
@@ -1326,7 +1326,7 @@ export const LandingFrontage: React.FC<LandingFrontageProps> = ({
 
           {/* Preset 2: 12° Gantry Tilt */}
           <div
-            onClick={() => onLoadPreset('synthetic_sphere_tilt_12deg')}
+            onClick={() => onLoadPreset('tilted-12deg')}
             className="group relative rounded-[28px] bg-[#121214] border border-white/[0.08] hover:border-white/[0.18] p-6 sm:p-7 transition-all duration-300 hover:-translate-y-1 cursor-pointer flex flex-col justify-between overflow-hidden shadow-[0_4px_24px_rgba(0,0,0,0.4)] hover:shadow-[0_12px_36px_rgba(0,0,0,0.6)] space-y-6 before:absolute before:inset-x-0 before:top-0 before:h-px before:bg-gradient-to-r before:from-transparent before:via-white/15 before:to-transparent"
           >
             <div>
@@ -1396,7 +1396,7 @@ export const LandingFrontage: React.FC<LandingFrontageProps> = ({
 
             {/* Link */}
             <div className="flex items-center gap-1.5 text-xs text-[#2997FF] group-hover:text-[#52aaff] transition-colors font-medium pt-3 border-t border-white/[0.04]">
-              {loadingPresetSlug === 'synthetic_sphere_tilt_12deg' ? (
+              {loadingPresetSlug === 'tilted-12deg' ? (
                 <>
                   <Loader2 className="w-3.5 h-3.5 animate-spin text-[#FF9F0A]" />
                   <span>Loading study...</span>
@@ -1412,7 +1412,7 @@ export const LandingFrontage: React.FC<LandingFrontageProps> = ({
 
           {/* Preset 3: 5 mm Patient Motion */}
           <div
-            onClick={() => onLoadPreset('synthetic_sphere_motion_5mm')}
+            onClick={() => onLoadPreset('motion-5mm')}
             className="group relative rounded-[28px] bg-[#121214] border border-white/[0.08] hover:border-white/[0.18] p-6 sm:p-7 transition-all duration-300 hover:-translate-y-1 cursor-pointer flex flex-col justify-between overflow-hidden shadow-[0_4px_24px_rgba(0,0,0,0.4)] hover:shadow-[0_12px_36px_rgba(0,0,0,0.6)] space-y-6 before:absolute before:inset-x-0 before:top-0 before:h-px before:bg-gradient-to-r before:from-transparent before:via-white/15 before:to-transparent"
           >
             <div>
@@ -1486,7 +1486,7 @@ export const LandingFrontage: React.FC<LandingFrontageProps> = ({
 
             {/* Link */}
             <div className="flex items-center gap-1.5 text-xs text-[#2997FF] group-hover:text-[#52aaff] transition-colors font-medium pt-3 border-t border-white/[0.04]">
-              {loadingPresetSlug === 'synthetic_sphere_motion_5mm' ? (
+              {loadingPresetSlug === 'motion-5mm' ? (
                 <>
                   <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0071E3]" />
                   <span>Loading study...</span>

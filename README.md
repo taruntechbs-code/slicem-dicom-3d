@@ -31,7 +31,7 @@ SliceM solves common clinical pitfalls in 3D anatomical reconstruction:
 1. **Unreliable DICOM Slice Ordering**: Sorting by filename or `InstanceNumber` fails on PACs exports; SliceM strictly projects `ImagePositionPatient` (0020,0032) along the acquisition normal $n = \text{IOP}_{row} \times \text{IOP}_{col}$.
 2. **Gantry Tilt Distortion**: CT scanners with tilted gantries induce affine shear; SliceM calculates the shear vector from consecutive IPPs and deskews the volume into an orthogonal patient reference frame.
 3. **Spacing Mismatches & Gaps**: Flags discrepancies between declared `SliceThickness` (0018,0050) and physical IPP displacement, while identifying missing slice gaps.
-4. **Patient Motion Artifacts**: Intra-scan motion causes serrated organ surfaces; SliceM performs slice-by-slice 2D-3D rigid registration with Mattes Mutual Information.
+4. **Patient Motion Artifacts**: SliceM estimates a robust physical trajectory from reliable slice foregrounds and corrects abrupt in-plane translations. The available measurements depend on scene content and slice coverage.
 5. **Mesh topology**: SliceM uses `vtkFlyingEdges3D`, VTK windowed-sinc smoothing, and optional PyMeshLab decimation and repair. Final indexed triangles are checked for defects in edge incidence, vertex links, and winding.
 
 Mesh reports separate indexed topology from orientation and measurement eligibility. The legacy `watertight` flag means edge closure, and `manifold` indicates basic geometry and closed indexed 2-manifold checks. Both refer to newly validated meshes when `mesh_validation` is present. Older reports remain readable. Self-intersection is currently unchecked, and eligible surface-integral volumes and sphericity estimates are provisional. Voxel volumes are reported independently.
@@ -68,7 +68,7 @@ slicem-dicom-3d/
 │   │   ├── core/
 │   │   │   ├── geometry.py         # IPP sorting, gantry tilt deskew, isotropic resampling
 │   │   │   ├── phantoms.py         # Synthetic DICOM CT phantom generator
-│   │   │   ├── motion.py           # 2D-3D slice-to-volume registration & motion injection
+│   │   │   ├── motion.py           # Physical slice-motion correction & synthetic motion injection
 │   │   │   ├── segment.py          # TotalSegmentator, nnU-Net & threshold segmenter
 │   │   │   ├── mesh.py             # Headless VTK Flying Edges, sinc smoothing, STL/OBJ/GLB
 │   │   │   ├── analytics.py        # SignedMaurer distance map wall thickness & radiomics
@@ -76,8 +76,9 @@ slicem-dicom-3d/
 │   │   │   └── presets.py          # Deterministic demo presets (< 1s load)
 │   │   └── validation/
 │   │       ├── metrics.py          # DSC, MSD, HD95, Volume Error, SliceM targets
+│   │       ├── mesh_accuracy.py    # Stage-by-stage analytical mesh benchmark
 │   │       └── run_benchmark.py    # Multi-case CLI benchmark suite
-│   └── tests/                      # Pytest suite (21 unit and integration tests)
+│   └── tests/                      # Unit and integration tests
 └── frontend/                       # Vite + React 18 + TypeScript + Tailwind CSS
     └── src/
         ├── App.tsx                 # Mode switcher: 5-Stop Pipeline vs Validation Dashboard
@@ -140,7 +141,9 @@ Start both the backend API and frontend development server with clean shutdown h
 SliceM includes unit and integration tests covering phantom generation, gantry deskewing, motion registration, segmentation, mesh topology, PDF generation, and benchmark endpoints:
 
 ```bash
-backend/.venv/bin/pytest backend/tests/ -v
+test_root=$(mktemp -d)
+SLICEM_WORKSPACE_DIR="$test_root/cases" PYTHONPATH=backend \
+  backend/.venv/bin/python -B -m pytest --basetemp="$test_root/pytest" backend/tests/ -v
 ```
 
 ### Building Frontend Production Bundle
@@ -152,7 +155,7 @@ cd frontend && npm run build
 
 ## 5. Benchmarks & Validation Suite
 
-SliceM includes an automated benchmark suite with rigorous clinical acceptance targets:
+SliceM includes an automated benchmark suite with engineering acceptance targets:
 - **Dice Similarity (DSC)**: $\ge 0.90$
 - **Mean Surface Distance (MSD)**: $\le 2.0\text{ mm}$
 - **95th Percentile Hausdorff (HD95)**: $\le 5.0\text{ mm}$
@@ -161,17 +164,44 @@ SliceM includes an automated benchmark suite with rigorous clinical acceptance t
 
 ### Run Synthetic Phantom Benchmark (3 Cases)
 ```bash
-PYTHONPATH=backend backend/.venv/bin/python -m app.validation.run_benchmark --mode phantom
+benchmark_root=$(mktemp -d)
+(cd backend && .venv/bin/python -B -m app.validation.run_benchmark \
+  --mode phantom --output-dir "$benchmark_root")
+(cd backend && .venv/bin/python -B -m app.validation.run_benchmark \
+  --mode phantom --motion-method sequential --output-dir "$benchmark_root")
 ```
-Outputs are recorded in `workspace/benchmarks/{run_id}/` in both CSV and JSON format and visualized in the frontend **Validation Dashboard**.
+Each run stores CSV and JSON results under `benchmarks/{run_id}/` in the selected directory. Runs initiated from the frontend **Validation Dashboard** use the configured workspace.
 
-### Run Clinical Dataset Benchmark
+The three synthetic cases recorded Dice of 0.98869 (clean), 0.98768 (tilted), and 0.97775 (motion) with the robust method. The historical sequential control recorded 0.89864 on the motion case. The robust method passed the existing 0.90 Dice target and reported a maximum synthetic vector error of 1.0791 mm, which exceeded the one-voxel warning threshold. Without known shifts the residual measures deviation from an estimated trajectory. The method estimates in-plane translations where the foreground is measurable. These synthetic results establish behavior on the fixtures only.
+
+### Run Mesh Accuracy Benchmark
+
 ```bash
-PYTHONPATH=backend backend/.venv/bin/python -m app.validation.run_benchmark \
-  --mode dataset \
-  --dataset-dir /path/to/paired_cases \
-  --engine totalsegmentator_fast
+(cd backend && .venv/bin/python -B -m app.validation.mesh_accuracy \
+  --output "$benchmark_root/mesh-accuracy.json")
 ```
+
+The mesh benchmark samples vertices and triangle centroids against analytical sphere and box surfaces in patient LPS millimetres. Its distance quantiles are one-way sample statistics. The JSON includes topology, signed and eligible mesh volumes, separate voxel volume, and face counts by stage and smoothing profile. Decimation stage measurements depend on the optional mesh backend.
+
+Milder smoothing reduced absolute sphere volume error from 0.91% to 0.21% while increasing sampled p95 surface distance from 0.18 mm to 0.25 mm. The published profile retained a +17.10% signed volume error on the oblique box. SliceM keeps the published smoothing profile. Face reduction retains the smoothed surface if the candidate changes checked topology or orientation, or exceeds a 2% eligible signed volume drift relative to the smoothed surface. This budget applies to the reduction stage, and final mesh volumes remain provisional.
+
+### Run Paired NIfTI Dataset Benchmark
+```bash
+(cd backend && .venv/bin/python -B -m app.validation.run_benchmark \
+  --mode dataset --output-dir "$benchmark_root" \
+  --dataset-dir /path/to/paired_cases \
+  --engine intensity_otsu)
+```
+
+The dataset runner reports discovered, evaluated, rejected, and failed cases. Supply verified modality and intensity metadata for engines that require it. Run private datasets only in an authorized environment.
+
+### Case Storage and Public Deployment
+
+The Hugging Face Space and `SLICEM_PUBLIC_DEMO=1` serve synthetic cases only. The frontend checks `/api/capabilities` before exposing DICOM uploads. The local launcher binds the backend to loopback by default. Keep any remote private backend behind authentication and use a restricted storage location via `SLICEM_WORKSPACE_DIR`. DICOM headers and images can contain identifying data.
+
+The private uploader limits DICOM input to 256 MiB, expanded archive data to 768 MiB, and entries to 4,096. Case stages publish under a per-case lock. Successful upstream reruns invalidate downstream artifacts. If a process stops during publication, the API blocks that case. An operator can inspect `.publication.json` and the indicated `.stage-*` directory, retain a backup, and recover a consistent generation before reopening the case.
+
+Changes to the backend and deployment files on GitHub `main` trigger the Hugging Face sync workflow. The workflow uses a write-scoped `HF_TOKEN` and advances the Space with a Git fast-forward. Verify the workflow conclusion, the Space revision, `/health`, and the public upload capability after deployment. Build the frontend with `VITE_API_BASE_URL` set to the intended backend.
 
 ---
 
@@ -214,7 +244,7 @@ SliceM provides a cross-check utility to verify coordinate system parity (LPS/RA
 SliceM includes 3 deterministic pre-computed presets accessible from Stop 1 (Load) for instantaneous evaluation (< 1s load):
 - **`clean-sphere`**: Clean 30 mm CT sphere phantom (all-PASS baseline).
 - **`tilted-12deg`**: 12° gantry tilt, scrambled order, spacing mismatch, 1-slice gap (demonstrates deskewing and mesh reconstruction).
-- **`motion-5mm`**: 5 mm slice-motion perturbed CT phantom (demonstrates slice-to-volume registration).
+- **`motion-5mm`**: 5 mm slice-motion perturbed CT phantom (demonstrates in-plane motion correction).
 
 ---
 
