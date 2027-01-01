@@ -24,12 +24,14 @@ def test_measured_face_reduction_gate_preserves_eligible_geometry():
     unchanged = validate_mesh(box.vertices + [2, 5, 8], box.faces)
     assert "topology" in _prefer_reference(initial, opened)
     assert "drift" in _prefer_reference(initial, scaled)
+    unmeasurable = initial.model_copy(update={"volume_measurement_status": "unavailable"})
+    assert "unavailable" in _prefer_reference(initial, unmeasurable)
     assert _prefer_reference(initial, unchanged) is None
     assert _prefer_reference(opened, initial) is None
 
 
 def test_stagewise_benchmark_includes_independent_holdout_and_preserves_voxel_grid():
-    result = run_mesh_accuracy()
+    result = run_mesh_accuracy(include_profiles=True)
     assert len(result["results"]) == 12
     assert {r["fixture"] for r in result["results"]} >= {"oblique-box", "holdout-small-sphere"}
     for row in result["results"]:
@@ -50,3 +52,8 @@ def test_stagewise_benchmark_includes_independent_holdout_and_preserves_voxel_gr
         assert row["stages"]["final"]["topology"] == "passed"
         assert abs(row["voxel_volume_error_pct"]) < 4
         assert abs(row["stages"]["final"]["signed_volume_error_pct"]) < 4
+
+    sphere = {r["setting"]: r for r in result["reconstruction_profiles"] if r["fixture"] == "sphere"}
+    for row in sphere.values():
+        assert row["stages"]["final"]["topology"] == "passed"
+    assert sphere["high_quality"]["stages"]["final"]["triangles"] >= sphere["balanced"]["stages"]["final"]["triangles"]

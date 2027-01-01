@@ -135,6 +135,16 @@ Start both the backend API and frontend development server with clean shutdown h
 - **Interactive Swagger Docs**: [http://localhost:8000/docs](http://localhost:8000/docs)
 - **Backend Health Check**: [http://localhost:8000/health](http://localhost:8000/health)
 
+### Apple Silicon Model Inference
+
+In the private workspace, select **TotalSegmentator Full (1.5 mm)** for the five-part cached CT model or **TotalSegmentator Fast (3 mm)** for the single-model option. The display and export grid follows the corrected input; these numbers describe model inference spacing. SliceM prefers MPS when PyTorch exposes it, reports the model's execution device, and retries on CPU if the MPS worker fails. MPS runs still use CPU preprocessing and export, and PyTorch can run individual unsupported operators on CPU.
+
+The isolated model worker uses nnU-Net's `predict_from_files_sequential` for preprocessing, inference, and export, so it does not need a multiprocessing Manager socket. Each backend process runs one model worker at a time to limit peak memory. The verified stack is PyTorch 2.15.0, TotalSegmentator 2.18.0 and nnU-Net v2.8.1. It reads existing checkpoints from `~/.totalsegmentator/nnunet/results` or `TOTALSEG_WEIGHTS_PATH`. Missing weights cause a controlled error. The worker does not download checkpoints or send inference usage statistics. No custom nnU-Net checkpoint is required for TotalSegmentator.
+
+### Reconstruction Quality
+
+In **Meshing Parameters**, Fast targets 40% triangle retention, Balanced 50%, and High Quality 90%. These presets act on the current segmentation. Inspect defaults to High Quality after TotalSegmentator Full and Balanced for other engines. The named profiles check smoothing displacement against 0.75 voxel in grid coordinates and check topology, orientation and 2% eligible volume drift against the extracted mesh. Decimation applies its own topology and 2% eligible volume-drift checks. The viewer's **Smooth Lighting** control changes shading normals while preserving vertex positions, physical measurements and exports.
+
 ---
 
 ## 4. Testing & Verification
@@ -180,7 +190,7 @@ The three synthetic cases recorded Dice of 0.98869 (clean), 0.98768 (tilted), an
 
 ```bash
 (cd backend && .venv/bin/python -B -m app.validation.mesh_accuracy \
-  --output "$benchmark_root/mesh-accuracy.json")
+  --profiles --output "$benchmark_root/mesh-accuracy.json")
 ```
 
 The mesh benchmark samples vertices and triangle centroids against analytical sphere and box surfaces in patient LPS millimetres. Its distance quantiles are one-way sample statistics. The JSON includes topology, signed and eligible mesh volumes, separate voxel volume, and face counts by stage and smoothing profile. Decimation stage measurements depend on the optional mesh backend.
@@ -188,6 +198,31 @@ The mesh benchmark samples vertices and triangle centroids against analytical sp
 Milder smoothing reduced absolute sphere volume error from 0.91% to 0.21% while increasing sampled p95 surface distance from 0.18 mm to 0.25 mm. SliceM keeps the published smoothing profile. Face reduction retains the smoothed surface if the candidate changes checked topology or orientation, or exceeds a 2% eligible signed volume drift relative to the smoothed surface. This budget applies to the reduction stage, and final mesh volumes remain provisional.
 
 The original oblique-box control includes samples on both opposing faces along two axes. Counting the foreground voxels as full cells yields +17.85% volume error relative to the 6,048 mm³ analytical box. The extracted mesh has +17.28% error and the final mesh has +17.10%. The benchmark preserves this control and repeats the same reconstruction at eight midpoint offsets along the lattice diagonal, spanning one voxel interval in each axis. The final mesh error ranges from −2.90% to +3.18%, with a mean of −1.38%. This sweep measures sensitivity to grid placement. Binary labels lack the subvoxel boundary measurements needed to recover the true box from the original mask. Production meshing settings and all original fixture results are preserved.
+
+In the preset sweep, High Quality reduced the oblique sphere's sampled p95 distance from 0.165 mm to 0.155 mm and retained 6,084 triangles compared with 3,380 for Balanced. On the oblique box, p95 increased from 0.816 mm to 0.839 mm. The profile preserves more triangle detail, with fixture-dependent accuracy.
+
+### Compare CPU and MPS Inference
+
+Use separate output names and the same pre-existing, authorized CT input and cached weights. Run one worker at a time. Add `--fast` to both invocations for the 3 mm comparison.
+
+```bash
+model_test=$(mktemp -d)
+for device in cpu mps; do
+  PYTORCH_ENABLE_MPS_FALLBACK=1 TOTALSEG_DISABLE_STATS=1 \
+    backend/.venv/bin/python -B backend/app/core/totalseg_worker.py \
+    -i /path/to/authorized_ct.nii.gz -o "$model_test/labels-$device.nii.gz" \
+    --ml -ta total --device "$device" --metrics "$model_test/$device.json"
+done
+```
+
+The reported worker runtime includes model loading, preprocessing, inference, and label export, and excludes Python imports. Process RSS and sampled Metal driver allocations are distinct measurements and must not be added to estimate unified memory usage. The MPS sample interval is 50 ms. Compare label IDs voxel-for-voxel on the same physical grid. Agreement between devices does not measure anatomical accuracy.
+
+One run per configuration on an Apple M5 with 24 GiB used the upstream `example_ct_sm.nii.gz` reference CT (122 × 101 × 30 at 3 mm). Full executed all five installed model parts. CPU and MPS produced identical integer labels across all 369,660 voxels within each mode, with 41 foreground labels for Full and 40 for Fast. These are observed workstation runtimes. [Reference CT sample described by NIH](https://hpc.nih.gov/apps/totalsegmentator.html)
+
+| CT model | CPU seconds | MPS seconds | CPU peak RSS | MPS peak RSS | MPS sampled Metal peak |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Full 1.5 mm | 366.46 | 25.67 | 13.97 GiB | 2.34 GiB | 4.51 GiB |
+| Fast 3 mm | 11.49 | 2.60 | 12.74 GiB | 3.50 GiB | 3.94 GiB |
 
 ### Run Paired NIfTI Dataset Benchmark
 ```bash

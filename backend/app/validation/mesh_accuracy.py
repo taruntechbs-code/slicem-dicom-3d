@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import SimpleITK as sitk
 
-from app.core.mesh import generate_structure_meshes
+from app.core.mesh import MESH_PROFILES, generate_structure_meshes
 from app.core.mesh_validation import validate_mesh
 
 
@@ -52,7 +52,7 @@ def score_surface(mesh, center, basis, extent, box=False):
     }
 
 
-def _measure_fixture(case, fixture, settings, grid_phase=0.0):
+def _measure_fixture(case, fixture, settings, grid_phase=0.0, use_profiles=False):
     name, spacing, angle, extent, box = fixture
     case.mkdir()
     c, s = np.cos(angle), np.sin(angle)
@@ -71,14 +71,16 @@ def _measure_fixture(case, fixture, settings, grid_phase=0.0):
     voxel_volume = float(np.count_nonzero(mask) * np.prod(spacing))
 
     for setting in settings:
-        parameters = SETTINGS[setting]
+        parameters = (MESH_PROFILES if use_profiles else SETTINGS)[setting]
         stages = {}
 
         def observe(label, stage, surface):
             assert label == 1
             stages[stage] = score_surface(surface, center, basis, extent, box)
 
-        result, = generate_structure_meshes(case, *parameters, observe_stage=observe)
+        result, = generate_structure_meshes(
+            case, *parameters, profile=setting if use_profiles else None, observe_stage=observe,
+        )
         if not result["mesh_files"]:
             raise RuntimeError(f"Synthetic reconstruction failed for {name}, {setting}")
         reference_volume = stages["final"]["reference_volume_mm3"]
@@ -90,7 +92,7 @@ def _measure_fixture(case, fixture, settings, grid_phase=0.0):
         }
 
 
-def run_mesh_accuracy():
+def run_mesh_accuracy(*, include_profiles=False):
     with TemporaryDirectory(prefix="slicem-mesh-accuracy-") as temporary:
         root = Path(temporary)
         results = [
@@ -104,19 +106,26 @@ def run_mesh_accuracy():
         for index, phase in enumerate(BOX_GRID_PHASES):
             row, = _measure_fixture(root / f"box-phase-{index}", box, ("published",), float(phase))
             phases.append({"grid_phase_voxels_per_axis": float(phase), **row})
+        profiles = [
+            row for fixture in FIXTURES
+            for row in _measure_fixture(root / f"profiles-{fixture[0]}", fixture, MESH_PROFILES, use_profiles=True)
+        ] if include_profiles else []
     return {
         "method": "Analytical sphere or box, LPS mm, sampled vertices and triangle centroids",
         "missing_decimation": "The optional backend did not expose a decimated surface",
         "results": results,
         "box_grid_phase_sweep": phases,
+        **({"reconstruction_profiles": profiles} if include_profiles else {}),
     }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--profiles", action="store_true", help="Also measure the supported reconstruction presets")
     args = parser.parse_args()
-    args.output.write_text(json.dumps(run_mesh_accuracy(), indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    result = run_mesh_accuracy(include_profiles=args.profiles)
+    args.output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

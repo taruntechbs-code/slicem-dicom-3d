@@ -512,6 +512,7 @@ def test_totalsegmentator_isolated_subprocess_invocation(tmp_path: Path, monkeyp
     )
 
     # 1. Assert command arguments
+    assert any(arg.endswith("totalseg_worker.py") for arg in intercepted_cmd)
     assert "--ml" in intercepted_cmd
     assert "-i" in intercepted_cmd
     assert "-o" in intercepted_cmd
@@ -756,6 +757,7 @@ def test_totalsegmentator_mps_selection_and_cpu_fallback(tmp_path: Path, monkeyp
     assert fallback_commands[1][fallback_commands[1].index("--device") + 1] == "cpu"
     assert res_fb.segmentation.device == "cpu"
     assert res_fb.segmentation.device_used == "cpu"
+    assert any("computed on CPU" in warning for warning in res_fb.segmentation.warnings)
 
     pdf_bytes_fb = generate_case_pdf(case_dir_fallback)
     pdf_text_fb = ""

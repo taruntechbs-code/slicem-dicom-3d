@@ -32,7 +32,7 @@ from app.core.geometry import (
     correct_volume_geometry,
     is_ignored_dicom_candidate,
 )
-from app.core.mesh import generate_structure_meshes
+from app.core.mesh import MeshProfile, generate_structure_meshes
 from app.core.motion import correct_slice_motion, inject_slice_motion
 from app.core.phantoms import generate_sphere_phantom
 from app.core.segment import (
@@ -885,6 +885,7 @@ class MeshGenerateRequest(BaseModel):
     pass_band: float = Field(default=0.1, ge=0.01, le=2.0, description="Windowed-Sinc passband filter frequency")
     target_reduction: float = Field(default=0.5, ge=0.0, le=0.9, description="Target quadric decimation face reduction")
     include_marching_cubes_baseline: bool = Field(default=False, description="Export unsmoothed Marching Cubes baseline")
+    profile: MeshProfile | None = Field(default=None, description="Preset overrides the smoothing and reduction fields")
 
 
 @router.post("/cases/{case_id}/mesh", response_model=CaseReport)
@@ -912,6 +913,7 @@ def generate_meshes(
                 pass_band=req.pass_band,
                 target_reduction=req.target_reduction,
                 include_marching_cubes_baseline=req.include_marching_cubes_baseline,
+                profile=req.profile,
             )
             report = compute_structure_analytics(stage, mesh_results)
             # PDF downloads are generated on demand for the published report.

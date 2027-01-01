@@ -42,6 +42,7 @@ export interface SegmentStatusResponse {
 }
 
 export interface MeshOptions {
+  profile?: 'fast' | 'balanced' | 'high_quality';
   smooth_iterations?: number;
   pass_band?: number;
   target_reduction?: number;

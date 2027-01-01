@@ -1559,8 +1559,8 @@ const SegmentStepView: React.FC<SegmentStepViewProps> = ({
               >
                 <option value="phantom_threshold">Phantom / Threshold (Fast Local)</option>
                 <option value="ct_bone_threshold" disabled={!calibratedHU}>CT Density Threshold (&gt; 300 HU)</option>
-                <option value="totalsegmentator_fast" disabled={!modelRequestAvailable}>TotalSegmentator (Fast)</option>
-                <option value="totalsegmentator_full" disabled={!modelRequestAvailable}>TotalSegmentator (Full)</option>
+                <option value="totalsegmentator_fast" disabled={!modelRequestAvailable}>TotalSegmentator Fast{scan.modality === 'CT' ? ' (3 mm)' : ''}</option>
+                <option value="totalsegmentator_full" disabled={!modelRequestAvailable}>TotalSegmentator Full{scan.modality === 'CT' ? ' (1.5 mm)' : ''}</option>
                 <option value="nnunet_custom" disabled>nnU-Net Custom (Unavailable)</option>
                 <option value="intensity_otsu">Adaptive Otsu (PET / SPECT / Non-CT)</option>
               </select>
@@ -1621,10 +1621,11 @@ const SegmentStepView: React.FC<SegmentStepViewProps> = ({
         </div>
       )}
 
-      {s.fallback_reason && (
+      {(s.fallback_reason || s.device_used) && (
         <div className="p-3.5 rounded-2xl bg-[#0A84FF]/10 border border-[#0A84FF]/20 text-xs text-[#0A84FF] flex items-center gap-2">
           <Info className="w-4 h-4 shrink-0" />
-          <span>{s.fallback_reason}</span>
+          <span>{s.fallback_reason || s.warnings.find((warning) => warning.startsWith('MPS inference failed.'))
+            || (s.device_used === 'mps' ? 'Apple GPU inference (Metal / MPS)' : s.device_used === 'gpu' ? 'CUDA GPU inference' : 'CPU inference')}</span>
         </div>
       )}
 

@@ -17,6 +17,13 @@ import { api, MeshOptions } from '../lib/api';
 import { getStructureColor } from '../lib/colors';
 import { MeshViewport3D } from './MeshViewport3D';
 
+const meshProfiles = {
+  fast: { label: 'Fast', iterations: 15, passBand: 0.10, reduction: 0.60 },
+  balanced: { label: 'Balanced', iterations: 20, passBand: 0.10, reduction: 0.50 },
+  high_quality: { label: 'High Quality', iterations: 25, passBand: 0.10, reduction: 0.10 },
+} as const;
+type MeshProfile = keyof typeof meshProfiles;
+
 export function formatStructureName(name: string): string {
   if (!name) return '';
   let clean = name.replace(/_/g, ' ').trim();
@@ -85,9 +92,12 @@ export const InspectStep: React.FC<InspectStepProps> = ({
     .includes(activeCase.segmentation.model_used ?? '');
 
   // Meshing configuration controls
-  const [smoothIterations, setSmoothIterations] = useState<number>(20);
-  const [passBand, setPassBand] = useState<number>(0.1);
-  const [targetReduction, setTargetReduction] = useState<number>(0.5);
+  const initialProfile = activeCase.segmentation.model_used === 'totalsegmentator_full' ? 'high_quality' : 'balanced';
+  const initialSettings = meshProfiles[initialProfile];
+  const [meshProfile, setMeshProfile] = useState<MeshProfile | 'custom'>(initialProfile);
+  const [smoothIterations, setSmoothIterations] = useState<number>(initialSettings.iterations);
+  const [passBand, setPassBand] = useState<number>(initialSettings.passBand);
+  const [targetReduction, setTargetReduction] = useState<number>(initialSettings.reduction);
   const [includeBaseline, setIncludeBaseline] = useState<boolean>(false);
   const [showConfigModal, setShowConfigModal] = useState<boolean>(false);
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
@@ -167,6 +177,7 @@ export const InspectStep: React.FC<InspectStepProps> = ({
     setErrorMessage(null);
     try {
       const options: MeshOptions = {
+        profile: meshProfile === 'custom' ? undefined : meshProfile,
         smooth_iterations: smoothIterations,
         pass_band: passBand,
         target_reduction: targetReduction,
@@ -831,6 +842,27 @@ export const InspectStep: React.FC<InspectStepProps> = ({
             </div>
 
             <div className="space-y-3.5 text-xs">
+              <label className="flex items-center justify-between gap-2 text-[#F5F5F7]">
+                <span>Reconstruction Quality</span>
+                <select
+                  value={meshProfile}
+                  onChange={(e) => {
+                    const choice = e.target.value as MeshProfile;
+                    const values = meshProfiles[choice];
+                    if (!values) return;
+                    setMeshProfile(choice);
+                    setSmoothIterations(values.iterations);
+                    setPassBand(values.passBand);
+                    setTargetReduction(values.reduction);
+                  }}
+                  className="bg-[#141416] border border-white/[0.08] text-[#F5F5F7] rounded-full px-2.5 py-1 text-xs outline-none hover:bg-[#2C2C2E] cursor-pointer"
+                >
+                  <option value="fast">{meshProfiles.fast.label}</option>
+                  <option value="balanced">{meshProfiles.balanced.label}</option>
+                  <option value="high_quality">{meshProfiles.high_quality.label}</option>
+                  {meshProfile === 'custom' && <option value="custom">Custom</option>}
+                </select>
+              </label>
               <div className="space-y-1">
                 <div className="flex items-center justify-between">
                   <span className="text-[#F5F5F7]">Windowed-Sinc Iterations</span>
@@ -842,7 +874,7 @@ export const InspectStep: React.FC<InspectStepProps> = ({
                   max={50}
                   step={5}
                   value={smoothIterations}
-                  onChange={(e) => setSmoothIterations(Number(e.target.value))}
+                  onChange={(e) => { setMeshProfile('custom'); setSmoothIterations(Number(e.target.value)); }}
                   className="w-full h-1"
                 />
               </div>
@@ -858,7 +890,7 @@ export const InspectStep: React.FC<InspectStepProps> = ({
                   max={0.5}
                   step={0.05}
                   value={passBand}
-                  onChange={(e) => setPassBand(parseFloat(e.target.value))}
+                  onChange={(e) => { setMeshProfile('custom'); setPassBand(parseFloat(e.target.value)); }}
                   className="w-full h-1"
                 />
               </div>
@@ -876,7 +908,7 @@ export const InspectStep: React.FC<InspectStepProps> = ({
                   max={0.8}
                   step={0.1}
                   value={targetReduction}
-                  onChange={(e) => setTargetReduction(parseFloat(e.target.value))}
+                  onChange={(e) => { setMeshProfile('custom'); setTargetReduction(parseFloat(e.target.value)); }}
                   className="w-full h-1"
                 />
               </div>

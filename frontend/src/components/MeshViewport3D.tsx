@@ -26,87 +26,50 @@ function disposeMeshes(root: THREE.Object3D) {
   geometries.forEach((geometry) => geometry.dispose());
 }
 
-/**
- * Viewer-only Taubin smoothing (iterations=2, lambda=0.5, mu=-0.53).
- * Softens stair-stepping on the displayed surface.
- */
-function applyTaubinSmoothingToGeometry(
-  geometry: THREE.BufferGeometry,
-  isSmoothed: boolean,
-  iterations = 2,
-  lambda = 0.5,
-  mu = -0.53
-) {
-  const posAttr = geometry.attributes.position;
-  if (!posAttr) return;
+/** Smooth lighting normals only. Vertex positions and exported geometry stay intact. */
+function applyNormalShading(geometry: THREE.BufferGeometry, smooth: boolean) {
+  if (!geometry.getAttribute('normal')) geometry.computeVertexNormals();
+  const normals = geometry.getAttribute('normal');
+  if (!normals || !geometry.index) return;
 
-  if (!geometry.userData.rawPositions) {
-    geometry.userData.rawPositions = new Float32Array(posAttr.array);
-  }
-
-  if (isSmoothed) {
-    if (!geometry.userData.smoothedPositions) {
-      const vertexCount = posAttr.count;
-      const index = geometry.index;
-      if (!index) {
-        geometry.userData.smoothedPositions = geometry.userData.rawPositions.slice();
-      } else {
-        const indices = index.array;
-        const neighbors: Set<number>[] = Array.from({ length: vertexCount }, () => new Set());
-        for (let i = 0; i < indices.length; i += 3) {
-          const a = indices[i];
-          const b = indices[i + 1];
-          const c = indices[i + 2];
-          neighbors[a].add(b).add(c);
-          neighbors[b].add(a).add(c);
-          neighbors[c].add(a).add(b);
-        }
-
-        const currentPos = new Float32Array(geometry.userData.rawPositions);
-        const tempPos = new Float32Array(vertexCount * 3);
-
-        const performStep = (source: Float32Array, target: Float32Array, factor: number) => {
-          for (let i = 0; i < vertexCount; i++) {
-            const i3 = i * 3;
-            const nbrs = neighbors[i];
-            if (nbrs.size === 0) {
-              target[i3] = source[i3];
-              target[i3 + 1] = source[i3 + 1];
-              target[i3 + 2] = source[i3 + 2];
-              continue;
-            }
-            let avgX = 0, avgY = 0, avgZ = 0;
-            nbrs.forEach((n) => {
-              const n3 = n * 3;
-              avgX += source[n3];
-              avgY += source[n3 + 1];
-              avgZ += source[n3 + 2];
-            });
-            const deg = nbrs.size;
-            avgX /= deg;
-            avgY /= deg;
-            avgZ /= deg;
-
-            target[i3] = source[i3] + factor * (avgX - source[i3]);
-            target[i3 + 1] = source[i3 + 1] + factor * (avgY - source[i3 + 1]);
-            target[i3 + 2] = source[i3 + 2] + factor * (avgZ - source[i3 + 2]);
-          }
-        };
-
-        for (let it = 0; it < iterations; it++) {
-          performStep(currentPos, tempPos, lambda);
-          performStep(tempPos, currentPos, mu);
-        }
-        geometry.userData.smoothedPositions = currentPos;
+  const base: Float32Array = geometry.userData.baseNormals ?? new Float32Array(normals.array);
+  geometry.userData.baseNormals = base;
+  if (smooth && !geometry.userData.shadingNormals) {
+    const weights = new Float32Array(base.length);
+    const index = geometry.index.array;
+    const threshold = Math.cos(Math.PI / 4);
+    const accumulate = (a: number, b: number) => {
+      const similarity = base[a] * base[b] + base[a + 1] * base[b + 1] + base[a + 2] * base[b + 2];
+      if (similarity < threshold) return;
+      for (let axis = 0; axis < 3; axis++) {
+        weights[a + axis] += base[b + axis];
+        weights[b + axis] += base[a + axis];
       }
+    };
+    for (let i = 0; i < index.length; i += 3) {
+      const a = 3 * index[i];
+      const b = 3 * index[i + 1];
+      const c = 3 * index[i + 2];
+      accumulate(a, b);
+      accumulate(b, c);
+      accumulate(c, a);
     }
-    (posAttr.array as Float32Array).set(geometry.userData.smoothedPositions);
-  } else {
-    (posAttr.array as Float32Array).set(geometry.userData.rawPositions);
+    const filtered = base.slice();
+    for (let i = 0; i < base.length; i += 3) {
+      const length = Math.hypot(weights[i], weights[i + 1], weights[i + 2]);
+      if (length === 0) continue;
+      const x = 0.55 * base[i] + 0.45 * weights[i] / length;
+      const y = 0.55 * base[i + 1] + 0.45 * weights[i + 1] / length;
+      const z = 0.55 * base[i + 2] + 0.45 * weights[i + 2] / length;
+      const norm = Math.hypot(x, y, z);
+      filtered[i] = x / norm;
+      filtered[i + 1] = y / norm;
+      filtered[i + 2] = z / norm;
+    }
+    geometry.userData.shadingNormals = filtered;
   }
-
-  posAttr.needsUpdate = true;
-  geometry.computeVertexNormals();
+  (normals.array as Float32Array).set(smooth ? geometry.userData.shadingNormals : base);
+  normals.needsUpdate = true;
 }
 
 interface MeshViewport3DProps {
@@ -162,8 +125,8 @@ export const MeshViewport3D: React.FC<MeshViewport3DProps> = ({
         mat.color.set(color);
         if (mat.vertexColors || mat.transparent !== (opacity < 0.99)) mat.needsUpdate = true;
         mat.vertexColors = false;
-        mat.roughness = 0.35;
-        mat.metalness = 0.15;
+        mat.roughness = 0.52;
+        mat.metalness = 0.05;
         mat.wireframe = state.wireframe;
         mat.opacity = opacity;
         mat.transparent = opacity < 0.99;
@@ -239,8 +202,13 @@ export const MeshViewport3D: React.FC<MeshViewport3DProps> = ({
 
     // Renderer
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
+    const updatePixelRatio = () => {
+      const multisampled = renderer.getContext().getContextAttributes()?.antialias;
+      const minimum = multisampled ? 1 : 1.5;
+      renderer.setPixelRatio(Math.min(Math.max(window.devicePixelRatio, minimum), 2));
+    };
+    updatePixelRatio();
     renderer.setSize(width, height);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.1;
     container.appendChild(renderer.domElement);
@@ -254,18 +222,18 @@ export const MeshViewport3D: React.FC<MeshViewport3DProps> = ({
     controlsRef.current = controls;
 
     // Studio Lighting
-    const ambientLight = new THREE.AmbientLight(0xffffff, 0.8);
+    const ambientLight = new THREE.HemisphereLight(0xf5f5f7, 0x454549, 1.15);
     scene.add(ambientLight);
 
-    const dirLight1 = new THREE.DirectionalLight(0xffffff, 0.9);
+    const dirLight1 = new THREE.DirectionalLight(0xffffff, 0.8);
     dirLight1.position.set(120, 200, 150);
     scene.add(dirLight1);
 
-    const dirLight2 = new THREE.DirectionalLight(0x86868b, 0.4);
+    const dirLight2 = new THREE.DirectionalLight(0xc4c4c9, 0.35);
     dirLight2.position.set(-120, -100, -150);
     scene.add(dirLight2);
 
-    const topLight = new THREE.DirectionalLight(0x0a84ff, 0.25);
+    const topLight = new THREE.DirectionalLight(0x8bbcff, 0.14);
     topLight.position.set(0, 250, 0);
     scene.add(topLight);
 
@@ -294,12 +262,15 @@ export const MeshViewport3D: React.FC<MeshViewport3DProps> = ({
       if (!container || !renderer || !camera) return;
       const w = container.clientWidth;
       const h = container.clientHeight;
+      if (w === 0 || h === 0) return;
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
+      updatePixelRatio();
       renderer.setSize(w, h);
     };
 
-    window.addEventListener('resize', handleResize);
+    const resizeObserver = new ResizeObserver(handleResize);
+    resizeObserver.observe(container);
 
     // Click Raycasting for structure selection
     const raycaster = new THREE.Raycaster();
@@ -311,7 +282,7 @@ export const MeshViewport3D: React.FC<MeshViewport3DProps> = ({
       mouse.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
 
       raycaster.setFromCamera(mouse, camera);
-      const intersects = raycaster.intersectObjects(meshesGroup.children, true);
+      const intersects = raycaster.intersectObjects(meshesGroup.children.filter((root) => root.visible), true);
 
       if (intersects.length > 0) {
         let obj: THREE.Object3D | null = intersects[0].object;
@@ -328,7 +299,7 @@ export const MeshViewport3D: React.FC<MeshViewport3DProps> = ({
     renderer.domElement.addEventListener('click', handleClick);
 
     return () => {
-      window.removeEventListener('resize', handleResize);
+      resizeObserver.disconnect();
       renderer.domElement.removeEventListener('click', handleClick);
       cancelAnimationFrame(animationFrameId);
       controls.dispose();
@@ -375,7 +346,7 @@ export const MeshViewport3D: React.FC<MeshViewport3DProps> = ({
         root.traverse((node) => {
           if (node instanceof THREE.Mesh) {
             node.userData.structureId = st.id;
-            applyTaubinSmoothingToGeometry(node.geometry, presentation.current.isSmoothed);
+            applyNormalShading(node.geometry, presentation.current.isSmoothed);
           }
         });
         showStructure(root, st);
@@ -394,14 +365,14 @@ export const MeshViewport3D: React.FC<MeshViewport3DProps> = ({
     };
   }, [caseId, structures, frameScene, showStructure]);
 
-  // Apply Taubin smoothing / raw vertex restore when toggle changes
+  // Apply the display-normal preference to currently loaded meshes.
   useEffect(() => {
     if (!meshesGroupRef.current) return;
     meshesGroupRef.current.traverse((child) => {
       if ((child as THREE.Mesh).isMesh) {
         const mesh = child as THREE.Mesh;
         if (mesh.geometry) {
-          applyTaubinSmoothingToGeometry(mesh.geometry, isSmoothed);
+          applyNormalShading(mesh.geometry, isSmoothed);
         }
       }
     });
@@ -429,9 +400,10 @@ export const MeshViewport3D: React.FC<MeshViewport3DProps> = ({
               ? 'bg-[#1C1C1E]/80 hover:bg-[#2C2C2E] text-[#30D158] border-white/[0.08]'
               : 'bg-[#1C1C1E]/80 hover:bg-[#2C2C2E] text-[#FF9F0A] border-white/[0.08]'
           }`}
-          title="Toggle viewer-only Taubin smoothing"
+          aria-pressed={isSmoothed}
+          title="Toggle normal smoothing without changing mesh geometry"
         >
-          {isSmoothed ? 'Smooth (Taubin)' : 'Base Mesh'}
+          {isSmoothed ? 'Smooth Lighting' : 'Base Lighting'}
         </button>
 
         <button
@@ -441,6 +413,7 @@ export const MeshViewport3D: React.FC<MeshViewport3DProps> = ({
               ? 'bg-[#0A84FF] text-white border-transparent shadow-sm'
               : 'bg-[#1C1C1E]/80 hover:bg-[#2C2C2E] text-[#F5F5F7] border-white/[0.08]'
           }`}
+          aria-pressed={wireframe}
           title="Toggle Wireframe"
         >
           Wireframe

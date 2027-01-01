@@ -20,6 +20,7 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Lock
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -39,9 +40,11 @@ from app.core.segmentation_policy import (
     select_model_task,
     threshold_display_name,
 )
+from app.core.totalseg_worker import MISSING_WEIGHTS
 from app.models.schemas import CaseReport, StageStatus, StructureReport
 
 logger = logging.getLogger("slicem.segment")
+_model_worker_lock = Lock()
 
 CANONICAL_STRUCTURE_COLORS: List[str] = [
     "#38BDF8",  # 1. Sky blue
@@ -273,10 +276,10 @@ def _select_model_device() -> str:
     try:
         import torch
 
-        if torch.cuda.is_available():
-            return "gpu"
         if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
             return "mps"
+        if torch.cuda.is_available():
+            return "gpu"
     except ImportError:
         pass
     return "cpu"
@@ -293,16 +296,13 @@ def _segment_totalsegmentator(
     model_task: Optional[Tuple[str, Dict[int, str]]] = None,
     reference: Optional[sitk.Image] = None,
     reference_grid: Optional[Grid] = None,
+    device_warnings: list[str] | None = None,
 ) -> Tuple[sitk.Image, Dict[int, str], str]:
     """Execute the validated task and accept only aligned, discrete model output."""
     chosen_task, task_map = model_task or select_model_task(
         canonical_dicom_modality(modality), fast, task, roi_subset
     )
-    cli_path = Path(sys.executable).parent / "TotalSegmentator"
-    if cli_path.is_file() and os.access(cli_path, os.X_OK):
-        base_cmd = [str(cli_path)]
-    else:
-        base_cmd = [sys.executable, "-m", "totalsegmentator.bin.TotalSegmentator"]
+    base_cmd = [sys.executable, "-B", str(Path(__file__).with_name("totalseg_worker.py"))]
 
     env = os.environ.copy()
     env.update({
@@ -316,7 +316,8 @@ def _segment_totalsegmentator(
     device = _select_model_device()
     mode = "fast" if fast else "full"
 
-    with TemporaryDirectory(prefix=".totalseg-", dir=volume_path.parent) as output_dir:
+    # A second model process can exhaust unified memory even when one fits.
+    with _model_worker_lock, TemporaryDirectory(prefix=".totalseg-", dir=volume_path.parent) as output_dir:
         out_path = Path(output_dir) / "labels.nii.gz"
 
         def predict(dev: str) -> subprocess.CompletedProcess:
@@ -336,13 +337,17 @@ def _segment_totalsegmentator(
         if job_callback:
             job_callback(35, f"Running TotalSegmentator ({mode}, device={device})...")
         proc = predict(device)
-        if proc.returncode != 0 and device == "mps":
+        if proc.returncode not in (0, MISSING_WEIGHTS) and device == "mps":
             logger.warning("TotalSegmentator MPS execution failed (code %d); retrying on CPU.", proc.returncode)
+            if device_warnings is not None:
+                device_warnings.append("MPS inference failed. This result was computed on CPU.")
             device = "cpu"
             out_path.unlink(missing_ok=True)
             if job_callback:
                 job_callback(40, f"Retrying TotalSegmentator on CPU ({mode})...")
             proc = predict(device)
+        if proc.returncode == MISSING_WEIGHTS:
+            raise SegmentationResultError("The requested TotalSegmentator weights are not installed. Downloads are disabled.", 503)
         if proc.returncode != 0:
             raise SegmentationResultError(f"TotalSegmentator failed (code {proc.returncode}).")
         if not out_path.is_file():
@@ -464,6 +469,7 @@ def execute_segmentation(
     if job_callback:
         job_callback(30, f"Executing segmentation engine '{engine}'...")
     actual_device = "cpu"
+    device_warnings = []
     if engine == "phantom_threshold":
         raw_label_img, label_names = _segment_phantom_threshold(volume_img, acquisition)
     elif engine == "ct_bone_threshold":
@@ -480,6 +486,7 @@ def execute_segmentation(
             model_task=plan.model_task,
             reference=volume_img,
             reference_grid=reference_grid,
+            device_warnings=device_warnings,
         )
 
     # 3. Topological cleanup & component integrity audit
@@ -587,7 +594,7 @@ def execute_segmentation(
     report.segmentation.peak_vram_mb = None
     report.segmentation.device = actual_device
     report.segmentation.device_used = actual_device
-    report.segmentation.warnings = topology_warnings
+    report.segmentation.warnings = topology_warnings + device_warnings
     report.structures = structures
     report.stage_timings_sec["segment"] = runtime_sec
 

@@ -14,7 +14,7 @@ import json
 import logging
 from pathlib import Path
 import re
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
 import numpy as np
 import SimpleITK as sitk
@@ -35,6 +35,13 @@ from vtkmodules.vtkFiltersCore import (
 
 logger = logging.getLogger(__name__)
 MAX_DECIMATION_VOLUME_DRIFT = 0.02
+MAX_SMOOTHING_VOXEL_FRACTION = 0.75
+MeshProfile = Literal["fast", "balanced", "high_quality"]
+MESH_PROFILES: dict[MeshProfile, tuple[int, float, float]] = {
+    "fast": (15, 0.10, 0.60),
+    "balanced": (20, 0.10, 0.50),
+    "high_quality": (25, 0.10, 0.10),
+}
 
 # Optional pymeshlab support with graceful fallback
 try:
@@ -118,8 +125,10 @@ def _repair_and_decimate(
     return mesh
 
 
-def _prefer_reference(reference: MeshValidationReport, candidate: MeshValidationReport) -> str | None:
-    """Protect properties measured before face reduction."""
+def _prefer_reference(
+    reference: MeshValidationReport, candidate: MeshValidationReport, stage: str = "Face reduction",
+) -> str | None:
+    """Protect checked topology, orientation and eligible signed volume."""
     if not reference.geometry_valid or not reference.closed_two_manifold or not reference.winding_consistent:
         return None
     if (
@@ -128,13 +137,15 @@ def _prefer_reference(reference: MeshValidationReport, candidate: MeshValidation
         or sorted((c.euler_characteristic, c.orientation) for c in candidate.components)
         != sorted((c.euler_characteristic, c.orientation) for c in reference.components)
     ):
-        return "Face reduction changed checked topology or orientation."
+        return f"{stage} changed checked topology or orientation."
+    if reference.volume_measurement_status == "provisional" and candidate.volume_measurement_status != "provisional":
+        return f"{stage} made a previously available volume estimate unavailable."
     before, after = reference.signed_volume_mm3, candidate.signed_volume_mm3
     if (
         reference.volume_measurement_status == candidate.volume_measurement_status == "provisional"
         and before is not None and after is not None and abs(after - before) > MAX_DECIMATION_VOLUME_DRIFT * before
     ):
-        return "Face reduction exceeded the 2% drift budget relative to the smoothed surface."
+        return f"{stage} exceeded the 2% volume drift budget relative to its input surface."
     return None
 
 
@@ -145,6 +156,7 @@ def generate_structure_meshes(
     target_reduction: float = 0.5,
     include_marching_cubes_baseline: bool = False,
     *,
+    profile: MeshProfile | None = None,
     observe_stage: Callable[[int, str, trimesh.Trimesh], None] | None = None,
 ) -> List[Dict[str, Any]]:
     """Generate and check 3D surface meshes from segmentation labels.
@@ -155,6 +167,7 @@ def generate_structure_meshes(
         pass_band: Windowed-Sinc passband parameter (smaller = smoother, 0.1 is standard).
         target_reduction: Fraction of faces to eliminate during decimation (0.0 to 0.8).
         include_marching_cubes_baseline: Whether to export unsmoothed Marching Cubes baseline.
+        profile: Optional validated smoothing and triangle-retention preset.
         observe_stage: Optional observation of independent patient-space stage snapshots.
 
     Returns:
@@ -205,7 +218,9 @@ def generate_structure_meshes(
     effective_pass_band = pass_band
 
     report_file = case_dir / "report.json"
-    if report_file.is_file():
+    if profile is not None:
+        effective_iterations, effective_pass_band, target_reduction = MESH_PROFILES[profile]
+    elif report_file.is_file():
         try:
             with open(report_file, "r", encoding="utf-8") as f:
                 rdata = json.load(f)
@@ -256,8 +271,9 @@ def generate_structure_meshes(
             fe.SetInputData(vtk_img)
             fe.SetValue(0, 0.5)
             fe.Update()
-            if observe_stage is not None:
-                observe("extraction", _polydata_to_trimesh(fe.GetOutput()))
+            extracted = _polydata_to_trimesh(fe.GetOutput()) if profile or observe_stage else None
+            if extracted is not None:
+                observe("extraction", extracted)
 
             # 3. VTK windowed-sinc smoothing
             smooth = vtkWindowedSincPolyDataFilter()
@@ -272,6 +288,24 @@ def generate_structure_meshes(
             # 4. Convert smoothed surface to trimesh
             mesh = _polydata_to_trimesh(smooth.GetOutput())
             observe("smoothing", mesh)
+            smoothing_warning = None
+            if profile is not None and extracted is not None:
+                original_points = vtk_to_numpy(fe.GetOutput().GetPoints().GetData())
+                smoothed_points = vtk_to_numpy(smooth.GetOutput().GetPoints().GetData())
+                if original_points.shape != smoothed_points.shape or np.max(
+                    np.linalg.norm((smoothed_points - original_points) / spacing, axis=1),
+                ) > MAX_SMOOTHING_VOXEL_FRACTION:
+                    smoothing_warning = "Smoothing exceeded the vertex displacement budget."
+                else:
+                    trimesh.repair.fix_normals(extracted)
+                    trimesh.repair.fix_normals(mesh)
+                    smoothing_warning = _prefer_reference(
+                        validate_mesh(extracted.vertices, extracted.faces),
+                        validate_mesh(mesh.vertices, mesh.faces),
+                        "Smoothing",
+                    )
+                if smoothing_warning:
+                    mesh = extracted
             reference = mesh.copy() if len(mesh.faces) > 100 and target_reduction > 0 else None
 
             # 5. Decimation & topological hole repair
@@ -299,7 +333,9 @@ def generate_structure_meshes(
                     patient_mesh = reference.copy()
                     patient_mesh.apply_transform(local_to_patient)
                     validation = validate_mesh(patient_mesh.vertices, patient_mesh.faces)
-                    validation.warnings.append(f"{reason} Exported the smoothed surface without face reduction.")
+                    validation.warnings.append(f"{reason} Exported the reference surface without face reduction.")
+            if smoothing_warning:
+                validation.warnings.append(f"{smoothing_warning} Used the extracted surface as the reduction input.")
             observe("final", mesh)
             mesh_vol = validation.signed_volume_mm3 if validation.volume_measurement_status == "provisional" else None
             mesh_area = float(mesh.area) if validation.geometry_valid else None
