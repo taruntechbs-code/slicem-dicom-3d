@@ -396,6 +396,12 @@ def test_oblique_dicom_to_patient_space_mesh(tmp_path, record_property):
         np.testing.assert_allclose(value, expected, atol=NIFTI_ATOL, rtol=0)
 
     result = generate_structure_meshes(case, target_reduction=0.35)
+    validation = result[0]["mesh_validation"]
+    assert validation["closed_two_manifold"] and validation["winding_consistent"]
+    assert validation["face_component_count"] == 3
+    assert validation["euler_characteristic"] == 6
+    assert [component["genus"] for component in validation["components"]] == [0, 0, 0]
+    record_property("production_topology", json.dumps(validation))
     stl_path = _asset_paths(case, result, "stl")
     mesh = trimesh.load_mesh(stl_path)
     components = mesh.split()

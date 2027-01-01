@@ -56,13 +56,15 @@ export interface StructureReport {
   name: string;
   display_name?: string | null;
   color?: string | null;
-  volume_mm3: number;
-  surface_area_mm2: number;
+  volume_mm3: number | null;
+  voxel_volume_mm3?: number | null;
+  surface_area_mm2: number | null;
   mean_thickness_mm: number | null;
   intensity_mean: number;
   intensity_std: number;
   watertight: boolean;
   manifold: boolean;
+  mesh_validation?: MeshValidationReport | null;
   vertex_count: number;
   face_count: number;
   topology_components: number;
@@ -75,6 +77,21 @@ export interface StructureReport {
     bone_calcification?: number;
     [key: string]: number | undefined;
   } | null;
+}
+
+export interface MeshValidationReport {
+  validation_version: '1';
+  validation_status: 'passed' | 'failed' | 'not_checked';
+  geometry_valid: boolean | null;
+  closed_surface: boolean | null;
+  closed_two_manifold: boolean | null;
+  winding_consistent: boolean | null;
+  boundary_edge_count: number | null;
+  non_manifold_edge_count: number | null;
+  non_manifold_vertex_count: number | null;
+  self_intersection_status: 'not_checked' | 'not_detected' | 'detected';
+  volume_measurement_status: 'provisional' | 'unavailable';
+  warnings: string[];
 }
 
 export interface CaseReport {

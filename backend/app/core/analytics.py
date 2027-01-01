@@ -17,7 +17,7 @@ import SimpleITK as sitk
 
 from app.core.segment import get_canonical_structure_color
 from app.core.segmentation_policy import THRESHOLD_ENGINES, has_hu_units, threshold_display_name
-from app.models.schemas import CaseReport, StructureReport
+from app.models.schemas import CaseReport, MeshValidationReport, StructureReport
 
 
 def compute_sphericity(volume_mm3: float, surface_area_mm2: float) -> Optional[float]:
@@ -110,17 +110,35 @@ def compute_structure_analytics(
     consolidated_structures: List[StructureReport] = []
 
     # Map previous structure topology components if already recorded
-    prev_topology = {st.id: st.topology_components for st in report.structures}
+    previous = {st.id: st for st in report.structures}
     calibrated_hu = has_hu_units(case_dir, report)
     threshold_engine = report.segmentation.model_used in THRESHOLD_ENGINES
+    voxel_volume = float(np.prod(labels_img.GetSpacing()))
+    label_ids = (int(label) for label in np.unique(labels_arr) if label > 0)
 
-    for struct_id, mesh_data in mesh_dict.items():
-        name = mesh_data["name"]
+    for struct_id in dict.fromkeys([*mesh_dict, *previous, *labels_meta, *label_ids]):
+        mesh_data = mesh_dict.get(struct_id, {})
+        prior = previous.get(struct_id)
         meta_entry = labels_meta.get(struct_id, {})
+        name = mesh_data.get("name") or meta_entry.get("name") or (prior.name if prior else f"structure_{struct_id}")
+        validation_data = mesh_data.get("mesh_validation")
+        validation = MeshValidationReport.model_validate(validation_data) if validation_data is not None else (
+            MeshValidationReport(validation_status="not_checked", warnings=["No checked mesh result was produced."])
+        )
 
         # Extract binary mask
         bin_arr = (labels_arr == struct_id).astype(np.uint8)
-        if np.sum(bin_arr) == 0:
+        voxel_count = int(np.count_nonzero(bin_arr))
+        if voxel_count == 0:
+            if prior:
+                consolidated_structures.append(prior.model_copy(update={
+                    "mesh_validation": MeshValidationReport(
+                        validation_status="not_checked", warnings=["The structure has no current label voxels."],
+                    ),
+                    "volume_mm3": None, "voxel_volume_mm3": None, "surface_area_mm2": None,
+                    "watertight": False, "manifold": False, "vertex_count": 0, "face_count": 0,
+                    "sphericity": None, "mesh_files": {},
+                }))
             continue
 
         bin_img = sitk.GetImageFromArray(bin_arr)
@@ -148,14 +166,13 @@ def compute_structure_analytics(
 
         comps = meta_entry.get(
             "topology_components",
-            prev_topology.get(struct_id, 1),
+            prior.topology_components if prior else 1,
         )
         st_color = meta_entry.get("color") or get_canonical_structure_color(struct_id)
 
-        # 3D Sphericity from mesh volume and surface area
-        vol_v = float(mesh_data.get("volume_mm3", 0.0))
-        area_a = float(mesh_data.get("surface_area_mm2", 0.0))
-        sphericity = compute_sphericity(vol_v, area_a)
+        vol_v = mesh_data.get("volume_mm3") if validation.volume_measurement_status == "provisional" else None
+        area_a = mesh_data.get("surface_area_mm2") if validation.geometry_valid else None
+        sphericity = compute_sphericity(vol_v, area_a) if vol_v is not None and area_a is not None else None
 
         tissue_comp = (
             compute_tissue_composition(intensities)
@@ -168,17 +185,19 @@ def compute_structure_analytics(
             name=name,
             display_name=threshold_display_name(name, calibrated_hu) if threshold_engine else None,
             color=st_color,
-            volume_mm3=mesh_data["volume_mm3"],
-            surface_area_mm2=mesh_data["surface_area_mm2"],
+            volume_mm3=vol_v,
+            voxel_volume_mm3=round(voxel_count * voxel_volume, 2),
+            surface_area_mm2=area_a,
             mean_thickness_mm=mean_thickness_mm,
             intensity_mean=round(intensity_mean, 2),
             intensity_std=round(intensity_std, 2),
-            watertight=mesh_data["watertight"],
-            manifold=mesh_data["manifold"],
-            vertex_count=mesh_data["vertex_count"],
-            face_count=mesh_data["face_count"],
+            watertight=bool(validation.closed_surface),
+            manifold=bool(validation.geometry_valid and validation.closed_two_manifold),
+            mesh_validation=validation,
+            vertex_count=validation.vertex_count,
+            face_count=validation.face_count,
             topology_components=max(1, comps),
-            mesh_files=mesh_data["mesh_files"],
+            mesh_files=mesh_data.get("mesh_files", {}),
             sphericity=sphericity,
             tissue_composition=tissue_comp,
         )

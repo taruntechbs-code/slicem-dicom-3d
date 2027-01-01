@@ -263,7 +263,7 @@ export const App: React.FC = () => {
                       { step: 2, name: 'Geometry Verify', status: currentStep > 2 ? 'done' : currentStep === 2 ? 'active' : 'idle' },
                       { step: 3, name: 'Motion SVR', status: currentStep > 3 ? 'done' : currentStep === 3 ? 'active' : 'idle' },
                       { step: 4, name: 'AI Segmentation', status: currentStep > 4 ? 'done' : currentStep === 4 ? 'active' : 'idle' },
-                      { step: 5, name: 'Watertight Meshing', status: currentStep === 5 ? (activeCase.structures.some((st) => st.mesh_files?.glb) ? 'done' : 'active') : 'idle' },
+                      { step: 5, name: 'Mesh Inspection', status: currentStep === 5 ? (activeCase.structures.some((st) => st.mesh_files?.glb) ? 'done' : 'active') : 'idle' },
                     ].map((st) => (
                       <div key={st.step} className="flex items-center gap-2 shrink-0">
                         <div className={`w-2 h-2 rounded-full ${st.status === 'done'
@@ -1676,6 +1676,7 @@ const SegmentStepView: React.FC<SegmentStepViewProps> = ({
                 structures.map((st) => {
                   const color = getStructureColor(st);
                   const isVisible = visibleIds.includes(st.id);
+                  const voxelVolume = st.voxel_volume_mm3 ?? (st.vertex_count === 0 ? st.volume_mm3 : null);
 
                   return (
                     <div
@@ -1696,7 +1697,7 @@ const SegmentStepView: React.FC<SegmentStepViewProps> = ({
 
                       <div className="flex items-center gap-3 font-mono tabular-nums text-[11px]">
                         <span className="text-[#86868B]">
-                          {(st.volume_mm3 / 1000).toFixed(1)} cm³
+                          {voxelVolume == null ? '—' : `${(voxelVolume / 1000).toFixed(1)} cm³`}
                         </span>
                         <div
                           className={`w-4 h-4 rounded-full flex items-center justify-center border ${isVisible

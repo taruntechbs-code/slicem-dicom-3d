@@ -32,12 +32,14 @@ SliceM solves common clinical pitfalls in 3D anatomical reconstruction:
 2. **Gantry Tilt Distortion**: CT scanners with tilted gantries induce affine shear; SliceM calculates the shear vector from consecutive IPPs and deskews the volume into an orthogonal patient reference frame.
 3. **Spacing Mismatches & Gaps**: Flags discrepancies between declared `SliceThickness` (0018,0050) and physical IPP displacement, while identifying missing slice gaps.
 4. **Patient Motion Artifacts**: Intra-scan motion causes serrated organ surfaces; SliceM performs slice-by-slice 2D-3D rigid registration with Mattes Mutual Information.
-5. **Non-Manifold / Leaky Meshes**: Raw Marching Cubes generates non-manifold self-intersections and shrinking artifacts; SliceM uses `vtkFlyingEdges3D`, non-shrinking `vtkWindowedSincPolyDataFilter`, and quadric edge collapse to guarantee watertight, 2-manifold closed surfaces.
+5. **Mesh topology**: SliceM uses `vtkFlyingEdges3D`, VTK windowed-sinc smoothing, and optional PyMeshLab decimation and repair. Final indexed triangles are checked for defects in edge incidence, vertex links, and winding.
+
+Mesh reports separate indexed topology from orientation and measurement eligibility. The legacy `watertight` flag means edge closure, and `manifold` indicates basic geometry and closed indexed 2-manifold checks. Both refer to newly validated meshes when `mesh_validation` is present. Older reports remain readable. Self-intersection is currently unchecked, and eligible surface-integral volumes and sphericity estimates are provisional. Voxel volumes are reported independently.
 
 ```
 ┌─────────────────┐     ┌──────────────────┐     ┌───────────────────┐     ┌───────────────────┐     ┌────────────────────────┐
 │  Stop 1: Load   │ ──> │  Stop 2: Verify  │ ──> │  Stop 3: Correct  │ ──> │  Stop 4: Segment  │ ──> │  Stop 5: Inspect/Export │
-│ DICOM / Phantom │     │  IPP & Tilt Q/C  │     │ Deskew & Resample │     │ Multi-Engine AI   │     │  Watertight 3D & PDF   │
+│ DICOM / Phantom │     │  IPP & Tilt Q/C  │     │ Deskew & Resample │     │ Multi-Engine AI   │     │  Mesh Checks & PDF    │
 └─────────────────┘     └──────────────────┘     └───────────────────┘     └───────────────────┘     └────────────────────────┘
 ```
 
@@ -135,7 +137,7 @@ Start both the backend API and frontend development server with clean shutdown h
 ## 4. Testing & Verification
 
 ### Running Automated Test Suite
-SliceM includes 21 comprehensive unit and integration tests covering phantom generation, gantry deskewing, motion registration, segmentation, watertight mesh validation, PDF generation, and benchmark endpoints:
+SliceM includes unit and integration tests covering phantom generation, gantry deskewing, motion registration, segmentation, mesh topology, PDF generation, and benchmark endpoints:
 
 ```bash
 backend/.venv/bin/pytest backend/tests/ -v
@@ -223,5 +225,5 @@ SliceM includes 3 deterministic pre-computed presets accessible from Stop 1 (Loa
 
 ### Third-Party Software & Licensing Notes
 - **Core Pipeline**: MIT License.
-- **PyMeshLab**: Licensed under GPL-3.0. SliceM provides a native, zero-dependency VTK + Trimesh decimation and hole-filling fallback for commercial non-GPL deployment pipelines.
+- **PyMeshLab**: Licensed under GPL-3.0. SliceM uses Trimesh repair when PyMeshLab is unavailable.
 - **TotalSegmentator**: Licensed under Apache 2.0; please note that specific sub-models may have academic non-commercial terms.

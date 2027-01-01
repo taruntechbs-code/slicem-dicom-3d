@@ -131,6 +131,60 @@ class SegmentationReport(BaseModel):
     )
 
 
+class MeshComponentReport(BaseModel):
+    """Invariants of one edge-connected component of the indexed triangles."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    vertex_count: int = Field(ge=1)
+    edge_count: int = Field(ge=1)
+    face_count: int = Field(ge=1)
+    euler_characteristic: int
+    genus: Optional[int] = Field(default=None, ge=0)
+    signed_volume_mm3: Optional[float] = None
+    orientation: Literal["outward", "inward", "undetermined"] = "undetermined"
+
+
+class MeshValidationReport(BaseModel):
+    """Final indexed mesh checks. Null diagnostics were not established."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    validation_version: Literal["1"] = "1"
+    validation_status: Literal["passed", "failed", "not_checked"]
+    geometry_valid: Optional[bool] = None
+    vertex_count: int = Field(default=0, ge=0)
+    face_count: int = Field(default=0, ge=0)
+    unique_edge_count: Optional[int] = Field(default=None, ge=0)
+    boundary_edge_count: Optional[int] = Field(default=None, ge=0)
+    non_manifold_edge_count: Optional[int] = Field(default=None, ge=0)
+    non_manifold_vertex_count: Optional[int] = Field(default=None, ge=0)
+    invalid_index_face_count: Optional[int] = Field(default=None, ge=0)
+    repeated_index_face_count: Optional[int] = Field(default=None, ge=0)
+    zero_area_face_count: Optional[int] = Field(default=None, ge=0)
+    near_degenerate_face_count: Optional[int] = Field(default=None, ge=0)
+    duplicate_face_count: Optional[int] = Field(default=None, ge=0)
+    reversed_duplicate_face_count: Optional[int] = Field(default=None, ge=0)
+    unreferenced_vertex_count: Optional[int] = Field(default=None, ge=0)
+    coincident_vertex_count: Optional[int] = Field(default=None, ge=0)
+    edge_manifold: Optional[bool] = None
+    vertex_manifold: Optional[bool] = None
+    closed_surface: Optional[bool] = None
+    closed_two_manifold: Optional[bool] = None
+    winding_consistent: Optional[bool] = None
+    winding_conflict_edge_count: Optional[int] = Field(default=None, ge=0)
+    face_component_count: Optional[int] = Field(default=None, ge=0)
+    vertex_component_count: Optional[int] = Field(default=None, ge=0)
+    euler_characteristic: Optional[int] = None
+    components: List[MeshComponentReport] = Field(default_factory=list)
+    signed_volume_mm3: Optional[float] = None
+    shell_relationship: Literal["single", "separated_bounds", "undetermined"] = "undetermined"
+    self_intersection_status: Literal["not_checked", "not_detected", "detected"] = "not_checked"
+    self_intersection_count: Optional[int] = Field(default=None, ge=0)
+    volume_measurement_status: Literal["unavailable", "provisional"] = "unavailable"
+    warnings: List[str] = Field(default_factory=list)
+
+
 class StructureReport(BaseModel):
     """Quantitative morphological and topological metrics for an isolated segmented organ/structure."""
 
@@ -143,8 +197,11 @@ class StructureReport(BaseModel):
         default=None,
         description="Canonical hex color code for visualization and rendering (e.g. #38BDF8)",
     )
-    volume_mm3: float = Field(..., ge=0.0, description="Volumetric measure in cubic millimeters")
-    surface_area_mm2: float = Field(..., ge=0.0, description="Mesh surface area in square millimeters")
+    volume_mm3: Optional[float] = Field(
+        ..., ge=0.0, description="Voxel volume before meshing or eligible surface-integral estimate after meshing"
+    )
+    surface_area_mm2: Optional[float] = Field(..., ge=0.0, description="Sum of valid triangle areas in square millimeters")
+    voxel_volume_mm3: Optional[float] = Field(default=None, ge=0.0, description="Independent segmentation voxel count times voxel volume")
     mean_thickness_mm: Optional[float] = Field(
         default=None,
         ge=0.0,
@@ -152,8 +209,9 @@ class StructureReport(BaseModel):
     )
     intensity_mean: float = Field(..., description="Mean voxel intensity in the scan intensity unit")
     intensity_std: float = Field(..., ge=0.0, description="Standard deviation of voxel intensity")
-    watertight: bool = Field(..., description="Whether the extracted surface boundary is watertight (2-manifold closed)")
-    manifold: bool = Field(..., description="Whether mesh passes manifold topology tests")
+    watertight: bool = Field(..., description="Legacy flag for edge closure on newly checked meshes")
+    manifold: bool = Field(..., description="Legacy flag for basic geometry and closed indexed 2-manifold checks")
+    mesh_validation: Optional[MeshValidationReport] = Field(default=None, description="Null for legacy or unmeshed reports")
     vertex_count: int = Field(..., ge=0, description="Total vertices in final reconstructed mesh")
     face_count: int = Field(..., ge=0, description="Total triangular faces in reconstructed mesh")
     topology_components: int = Field(..., ge=1, description="Number of connected components")
@@ -165,7 +223,7 @@ class StructureReport(BaseModel):
         default=None,
         ge=0.0,
         le=1.0,
-        description="3D sphericity metric derived from watertight mesh volume and surface area [0, 1]",
+        description="Sphericity estimate from eligible provisional mesh volume and triangle surface area",
     )
     tissue_composition: Optional[Dict[str, float]] = Field(
         default=None,

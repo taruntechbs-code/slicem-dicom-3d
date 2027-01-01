@@ -806,7 +806,7 @@ def generate_meshes(
     case_id: str,
     req: MeshGenerateRequest = MeshGenerateRequest(),
 ) -> CaseReport:
-    """Generate watertight 3D meshes (.stl, .obj, .glb) and compute physical cortical analytics."""
+    """Generate 3D assets, check indexed topology, and report available measurements."""
     workspace = config.WORKSPACE_DIR
     case_dir = workspace / case_id
 

@@ -763,7 +763,7 @@ def generate_case_pdf(case_dir: Path) -> bytes:
         ("Surface Area (mm2)", 28.0, "R"),
         ("Mean Thk (mm)", 26.0, "R"),
         (intensity_header, 26.0, "R"),
-        ("Watertight", 18.0, "C"),
+        ("Edge Closed", 18.0, "C"),
         ("Manifold", 18.0, "C"),
     ]
 
@@ -788,7 +788,7 @@ def generate_case_pdf(case_dir: Path) -> bytes:
         curr_y += 7.0
     else:
         # Sort structures by volume descending so clinically prominent organs appear first
-        sorted_structures = sorted(report.structures, key=lambda st: st.volume_mm3, reverse=True)
+        sorted_structures = sorted(report.structures, key=lambda st: st.volume_mm3 or st.voxel_volume_mm3 or 0, reverse=True)
         visible_structures = sorted_structures[:8]
         overflow_count = len(sorted_structures) - len(visible_structures)
 
@@ -796,11 +796,21 @@ def generate_case_pdf(case_dir: Path) -> bytes:
             pdf.set_draw_color(*C_BORDER)
             pdf.set_xy(MARGIN, curr_y)
 
-            vol_cm3 = st.volume_mm3 / 1000.0
+            validation = st.mesh_validation
+            vol_str = (
+                f"~{st.volume_mm3 / 1000.0:,.2f}"
+                if validation and validation.volume_measurement_status == "provisional" and st.volume_mm3 is not None
+                else "N/A"
+            )
+            area_str = f"{st.surface_area_mm2:,.0f}" if st.surface_area_mm2 is not None and validation else "N/A"
             thk_str = f"{st.mean_thickness_mm:.2f}" if st.mean_thickness_mm is not None else "N/A"
             intensity_str = f"{st.intensity_mean:.0f} +/- {st.intensity_std:.0f}"
-            wt_str = "YES" if st.watertight else "NO"
-            man_str = "YES" if st.manifold else "NO"
+            wt_str = "N/C"
+            man_str = "N/C"
+            if validation and validation.closed_surface is not None:
+                wt_str = "YES" if st.watertight else "NO"
+            if validation and validation.validation_status != "not_checked":
+                man_str = "YES" if st.manifold else "NO"
 
             pdf.set_font("Helvetica", "B", 6.8)
             pdf.set_text_color(*C_TEXT)
@@ -812,10 +822,10 @@ def generate_case_pdf(case_dir: Path) -> bytes:
             pdf.cell(42.0, 4.6, struct_label, border="B", align="L")
 
             pdf.set_font("Helvetica", "", 6.8)
-            vol_fit = fit_text(pdf, f"{vol_cm3:,.2f} ", 24.0, margin=1.5)
+            vol_fit = fit_text(pdf, vol_str, 24.0, margin=1.5)
             pdf.cell(24.0, 4.6, vol_fit, border="B", align="R")
 
-            sa_fit = fit_text(pdf, f"{st.surface_area_mm2:,.0f} ", 28.0, margin=1.5)
+            sa_fit = fit_text(pdf, area_str, 28.0, margin=1.5)
             pdf.cell(28.0, 4.6, sa_fit, border="B", align="R")
 
             thk_fit = fit_text(pdf, f"{thk_str} ", 26.0, margin=1.5)
@@ -824,8 +834,8 @@ def generate_case_pdf(case_dir: Path) -> bytes:
             intensity_fit = fit_text(pdf, f"{intensity_str} ", 26.0, margin=1.5)
             pdf.cell(26.0, 4.6, intensity_fit, border="B", align="R")
 
-            # Watertight badge
-            if st.watertight:
+            # Indexed edge closure
+            if wt_str == "YES":
                 pdf.set_text_color(29, 131, 72)
             else:
                 pdf.set_text_color(185, 119, 14)
@@ -833,7 +843,7 @@ def generate_case_pdf(case_dir: Path) -> bytes:
             pdf.cell(18.0, 4.6, wt_str, border="B", align="C")
 
             # Manifold badge
-            if st.manifold:
+            if man_str == "YES":
                 pdf.set_text_color(29, 131, 72)
             else:
                 pdf.set_text_color(185, 119, 14)
@@ -861,7 +871,7 @@ def generate_case_pdf(case_dir: Path) -> bytes:
         pdf.cell(
             CONTENT_WIDTH,
             3.0,
-            "* Mesh Vol: Watertight 3D surface integral. Discrete 2D voxel mask volume may exhibit minor delta (<1%) due to curvature-preserving smoothing.",
+            "* ~ indicates provisional mesh volume. Voxel volume may differ. N/C means not checked. Self-intersection was not checked.",
             align="L",
         )
         curr_y += 4.2

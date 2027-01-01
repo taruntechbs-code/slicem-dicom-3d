@@ -229,6 +229,18 @@ export const InspectStep: React.FC<InspectStepProps> = ({
 
   const selectedStructure = structures.find((s) => s.id === selectedStructureId) || structures[0] || null;
   const hasMeshes = structures.some((s) => s.mesh_files && s.mesh_files.glb);
+  const validation = selectedStructure?.mesh_validation;
+  let meshStatus = selectedStructure?.vertex_count ? 'UNVERIFIED' : 'PENDING';
+  if (validation) {
+    meshStatus = validation.validation_status === 'not_checked' ? 'UNVERIFIED'
+      : validation.validation_status === 'failed' ? 'MESH WARN'
+      : validation.winding_consistent === false ? 'WINDING'
+      : 'CLOSED';
+  }
+  const volumeLabel = validation ? 'Mesh Volume' : selectedStructure?.vertex_count ? 'Legacy Volume' : 'Voxel Volume';
+  const displayedVolume = volumeLabel === 'Voxel Volume'
+    ? selectedStructure?.voxel_volume_mm3 ?? selectedStructure?.volume_mm3
+    : selectedStructure?.volume_mm3;
 
   return (
     <div className="space-y-6">
@@ -239,7 +251,7 @@ export const InspectStep: React.FC<InspectStepProps> = ({
             3D Inspection &amp; Export
           </h2>
           <p className="text-xs text-[#86868B] mt-0.5">
-            Watertight 2-manifold surfaces, cortical thickness, and CAD distributions
+            Surface topology checks, thickness estimates, and mesh exports
           </p>
         </div>
 
@@ -594,41 +606,36 @@ export const InspectStep: React.FC<InspectStepProps> = ({
                 </div>
                 <span
                   className={`text-[10px] font-medium px-2 py-0.5 rounded-full border shrink-0 ${
-                    selectedStructure.vertex_count === 0
+                    meshStatus === 'PENDING' || meshStatus === 'UNVERIFIED'
                       ? 'border-white/[0.08] text-[#86868B] bg-[#1C1C1E]'
-                      : selectedStructure.watertight
+                      : meshStatus === 'CLOSED'
                       ? 'border-[#30D158]/30 text-[#30D158] bg-[#30D158]/10'
                       : 'border-[#FF9F0A]/30 text-[#FF9F0A] bg-[#FF9F0A]/10'
                   }`}
+                  title={validation?.warnings.join(' ') || 'Closed status refers to indexed topology. Self-intersection was not checked.'}
                 >
-                  {selectedStructure.vertex_count === 0
-                    ? 'PENDING'
-                    : selectedStructure.watertight
-                    ? 'WATERTIGHT'
-                    : 'OPEN'}
+                  {meshStatus}
                 </span>
               </div>
 
               {/* Metrics Grid */}
               <div className="grid grid-cols-2 gap-2 text-xs">
                 <div className="p-2.5 rounded-xl bg-[#1C1C1E]/60 border border-white/[0.04]">
-                  <span className="text-[10px] text-[#86868B] block">Volume</span>
+                  <span className="text-[10px] text-[#86868B] block">{volumeLabel}</span>
                   <span className="font-mono tabular-nums font-semibold text-sm text-[#F5F5F7] mt-0.5 block">
-                    {(selectedStructure.volume_mm3 / 1000).toLocaleString('en-US', {
+                    {displayedVolume == null ? '—' : `${(displayedVolume / 1000).toLocaleString('en-US', {
                       minimumFractionDigits: 2,
                       maximumFractionDigits: 2,
-                    })}{' '}
-                    cm³*
+                    })} cm³${volumeLabel === 'Voxel Volume' ? '' : '*'}`}
                   </span>
                 </div>
 
                 <div className="p-2.5 rounded-xl bg-[#1C1C1E]/60 border border-white/[0.04]">
                   <span className="text-[10px] text-[#86868B] block">Surface Area</span>
                   <span className="font-mono tabular-nums font-semibold text-sm text-[#F5F5F7] mt-0.5 block">
-                    {selectedStructure.surface_area_mm2.toLocaleString('en-US', {
+                    {selectedStructure.surface_area_mm2 == null ? '—' : `${selectedStructure.surface_area_mm2.toLocaleString('en-US', {
                       maximumFractionDigits: 0,
-                    })}{' '}
-                    mm²
+                    })} mm²`}
                   </span>
                 </div>
 
@@ -670,10 +677,10 @@ export const InspectStep: React.FC<InspectStepProps> = ({
                 </div>
 
                 {/* 3D Sphericity Metric */}
-                {selectedStructure.sphericity !== undefined && selectedStructure.sphericity !== null && (
+                {validation?.volume_measurement_status === 'provisional' && selectedStructure.sphericity != null && (
                   <div className="p-2.5 rounded-xl bg-[#1C1C1E]/60 border border-white/[0.04] col-span-2 flex items-center justify-between">
                     <div>
-                      <span className="text-[10px] text-[#86868B] block">3D Sphericity</span>
+                      <span className="text-[10px] text-[#86868B] block">3D Sphericity*</span>
                       <span className="font-mono tabular-nums font-semibold text-sm text-[#F5F5F7] mt-0.5 block">
                         {selectedStructure.sphericity.toFixed(3)}
                         <span className="text-[11px] text-[#86868B] font-normal ml-1">Ψ</span>
@@ -763,7 +770,7 @@ export const InspectStep: React.FC<InspectStepProps> = ({
 
               {/* Volume Smoothing Explanatory Footnote */}
               <div className="text-[10px] text-[#86868B] italic leading-tight pt-1">
-                * Watertight 3D mesh volume calculated via surface divergence theorem; discrete 2D voxel mask volume may exhibit minor delta (&lt;1%) due to curvature-preserving smoothing.
+                * Mesh estimates are provisional or legacy values. Voxel volumes may differ. Self-intersection was not checked.
               </div>
 
               {/* Direct Model Downloads */}

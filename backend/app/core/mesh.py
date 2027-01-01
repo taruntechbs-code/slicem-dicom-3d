@@ -3,15 +3,15 @@
 Pipeline:
 1. Binary mask extraction for each segmented structure from labels.nii.gz.
 2. Isosurface generation via vtkFlyingEdges3D in local image space (mm).
-3. Non-shrinking surface smoothing via vtkWindowedSincPolyDataFilter.
-4. Curvature-preserving quadric decimation and topological hole repair via pymeshlab
-   (with fallback to vtkQuadricDecimation + trimesh repair).
-5. Strict topological validation via trimesh (watertightness, 2-manifold orientation).
+3. Surface smoothing via vtkWindowedSincPolyDataFilter.
+4. Optional PyMeshLab quadric decimation and repair, with a Trimesh repair fallback.
+5. Read-only validation of final indexed geometry, vertex links and winding.
 6. STL/OBJ in patient LPS millimetres, GLB in legacy display coordinates.
 7. Optional unsmoothed Marching Cubes baseline generation for comparison.
 """
 
 import json
+import logging
 from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Tuple
@@ -21,16 +21,19 @@ import SimpleITK as sitk
 import trimesh
 
 from app.core.segment import get_canonical_structure_color
+from app.core.mesh_validation import validate_mesh
+from app.models.schemas import MeshValidationReport
 from vtkmodules.util.numpy_support import numpy_to_vtk, vtk_to_numpy
 from vtkmodules.vtkCommonCore import VTK_UNSIGNED_CHAR
 from vtkmodules.vtkCommonDataModel import vtkImageData
 from vtkmodules.vtkFiltersCore import (
     vtkFlyingEdges3D,
     vtkMarchingCubes,
-    vtkQuadricDecimation,
     vtkTriangleFilter,
     vtkWindowedSincPolyDataFilter,
 )
+
+logger = logging.getLogger(__name__)
 
 # Optional pymeshlab support with graceful fallback
 try:
@@ -53,6 +56,8 @@ def _polydata_to_trimesh(poly: Any) -> trimesh.Trimesh:
     tri_filter.SetInputData(poly)
     tri_filter.Update()
     tri_poly = tri_filter.GetOutput()
+    if tri_poly.GetNumberOfPoints() == 0 or tri_poly.GetNumberOfPolys() == 0:
+        raise ValueError("No triangle surface was extracted.")
 
     pts = vtk_to_numpy(tri_poly.GetPoints().GetData())
     conn = vtk_to_numpy(tri_poly.GetPolys().GetConnectivityArray())
@@ -65,7 +70,7 @@ def _repair_and_decimate(
     mesh: trimesh.Trimesh,
     target_reduction: float = 0.5,
 ) -> trimesh.Trimesh:
-    """Decimate and repair mesh using pymeshlab if available, else trimesh/vtk fallback."""
+    """Decimate and repair via PyMeshLab when available, otherwise use Trimesh repair."""
     if len(mesh.faces) <= 100:
         return mesh
 
@@ -113,11 +118,11 @@ def generate_structure_meshes(
     target_reduction: float = 0.5,
     include_marching_cubes_baseline: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Generate watertight 3D surface meshes from segmentation labels.
+    """Generate and check 3D surface meshes from segmentation labels.
 
     Args:
         case_dir: Path to case directory containing labels.nii.gz and labels_meta.json.
-        smooth_iterations: Number of Windowed-Sinc smoothing iterations (preserves volume).
+        smooth_iterations: Number of VTK windowed-sinc smoothing iterations.
         pass_band: Windowed-Sinc passband parameter (smaller = smoother, 0.1 is standard).
         target_reduction: Fraction of faces to eliminate during decimation (0.0 to 0.8).
         include_marching_cubes_baseline: Whether to export unsmoothed Marching Cubes baseline.
@@ -165,8 +170,7 @@ def generate_structure_meshes(
     meshes_dir.mkdir(parents=True, exist_ok=True)
 
     # For 3 mm TotalSegmentator (Fast) models, use slightly stronger windowed-sinc smoothing
-    # when caller passes default settings (20 iterations, pass_band 0.1), reducing 3 mm stair-stepping
-    # ridges while preserving watertightness and volume (< 1% change).
+    # when the caller passes default settings (20 iterations, pass_band 0.1).
     effective_iterations = smooth_iterations
     effective_pass_band = pass_band
 
@@ -195,113 +199,122 @@ def generate_structure_meshes(
         if np.sum(bin_arr) == 0:
             continue
 
-        # Zero-pad mask by 1 voxel on all 6 faces to cleanly cap structures touching boundaries (watertight guarantee)
-        bin_arr_padded = np.pad(bin_arr, 1, mode="constant", constant_values=0)
-        padded_dims = (dims[0] + 2, dims[1] + 2, dims[2] + 2)
-        # In numpy (Z, Y, X), C-order flattening has X changing fastest, matching VTK (X, Y, Z)
-        bin_arr_contig = np.ascontiguousarray(bin_arr_padded, dtype=np.uint8)
-        vtk_scalars = numpy_to_vtk(bin_arr_contig.ravel(), deep=True, array_type=VTK_UNSIGNED_CHAR)
-
-        vtk_img = vtkImageData()
-        vtk_img.SetDimensions(padded_dims[0], padded_dims[1], padded_dims[2])
-        vtk_img.SetSpacing(spacing[0], spacing[1], spacing[2])
-        # Sample one padded voxel before index zero. VTK applies spacing here;
-        # patient direction and translation are applied once, after processing.
-        vtk_img.SetOrigin(*(-np.asarray(spacing)))
-        vtk_img.GetPointData().SetScalars(vtk_scalars)
-
-        # 2. Surface extraction via vtkFlyingEdges3D
-        fe = vtkFlyingEdges3D()
-        fe.SetInputData(vtk_img)
-        fe.SetValue(0, 0.5)
-        fe.Update()
-
-        # 3. Non-shrinking smoothing via vtkWindowedSincPolyDataFilter
-        smooth = vtkWindowedSincPolyDataFilter()
-        smooth.SetInputConnection(fe.GetOutputPort())
-        smooth.SetNumberOfIterations(effective_iterations)
-        smooth.SetPassBand(effective_pass_band)
-        smooth.NonManifoldSmoothingOn()
-        smooth.FeatureEdgeSmoothingOff()
-        smooth.NormalizeCoordinatesOn()
-        smooth.Update()
-
-        # 4. Convert smoothed surface to trimesh
-        mesh = _polydata_to_trimesh(smooth.GetOutput())
-
-        # 5. Decimation & topological hole repair
-        mesh = _repair_and_decimate(mesh, target_reduction=target_reduction)
-
-        # Ensure normals and winding are consistent
-        trimesh.repair.fix_normals(mesh)
-        trimesh.repair.fix_winding(mesh)
-
-        # 6. Topological validation
-        is_watertight = bool(mesh.is_watertight)
-        is_winding = bool(mesh.is_winding_consistent)
-        is_manifold = bool(is_watertight and is_winding)
-
-        mesh_vol = float(abs(mesh.volume))
-        mesh_area = float(mesh.area)
-        n_verts = int(len(mesh.vertices))
-        n_faces = int(len(mesh.faces))
-
-        # 7. Multi-format export: .stl, .obj, .glb
-        stl_path = meshes_dir / f"{slug}.stl"
-        obj_path = meshes_dir / f"{slug}.obj"
-        glb_path = meshes_dir / f"{slug}.glb"
-
-        patient_mesh = mesh.copy()
-        patient_mesh.apply_transform(local_to_patient)
-        patient_mesh.export(str(stl_path), file_type="stl")
-        patient_mesh.export(str(obj_path), file_type="obj")
-
-        # Color mesh for GLB asset rendering
         try:
-            rgba = trimesh.visual.color.hex_to_rgba(color_hex)
-            mesh.visual.vertex_colors = rgba
-        except Exception:
-            pass
+            # Include an exterior background sample on all six faces.
+            bin_arr_padded = np.pad(bin_arr, 1, mode="constant", constant_values=0)
+            padded_dims = (dims[0] + 2, dims[1] + 2, dims[2] + 2)
+            # In numpy (Z, Y, X), C-order flattening has X changing fastest, matching VTK (X, Y, Z)
+            bin_arr_contig = np.ascontiguousarray(bin_arr_padded, dtype=np.uint8)
+            vtk_scalars = numpy_to_vtk(bin_arr_contig.ravel(), deep=True, array_type=VTK_UNSIGNED_CHAR)
 
-        # Keep the viewer's image-axis numerics (local mm + legacy origin).
-        # GLB is a display asset, not a patient-space or metre-scaled export.
-        mesh.apply_translation(origin)
-        mesh.export(str(glb_path), file_type="glb")
+            vtk_img = vtkImageData()
+            vtk_img.SetDimensions(padded_dims[0], padded_dims[1], padded_dims[2])
+            vtk_img.SetSpacing(spacing[0], spacing[1], spacing[2])
+            # Sample one padded voxel before index zero. VTK applies spacing here;
+            # patient direction and translation are applied once, after processing.
+            vtk_img.SetOrigin(*(-np.asarray(spacing)))
+            vtk_img.GetPointData().SetScalars(vtk_scalars)
 
-        mesh_files: Dict[str, str] = {
-            "stl": f"meshes/{slug}.stl",
-            "obj": f"meshes/{slug}.obj",
-            "glb": f"meshes/{slug}.glb",
-        }
+            # 2. Surface extraction via vtkFlyingEdges3D
+            fe = vtkFlyingEdges3D()
+            fe.SetInputData(vtk_img)
+            fe.SetValue(0, 0.5)
+            fe.Update()
 
-        # 8. Optional unsmoothed Marching Cubes baseline
-        if include_marching_cubes_baseline:
-            mc = vtkMarchingCubes()
-            mc.SetInputData(vtk_img)
-            mc.SetValue(0, 0.5)
-            mc.Update()
+            # 3. VTK windowed-sinc smoothing
+            smooth = vtkWindowedSincPolyDataFilter()
+            smooth.SetInputConnection(fe.GetOutputPort())
+            smooth.SetNumberOfIterations(effective_iterations)
+            smooth.SetPassBand(effective_pass_band)
+            smooth.NonManifoldSmoothingOn()
+            smooth.FeatureEdgeSmoothingOff()
+            smooth.NormalizeCoordinatesOn()
+            smooth.Update()
 
-            mc_mesh = _polydata_to_trimesh(mc.GetOutput())
+            # 4. Convert smoothed surface to trimesh
+            mesh = _polydata_to_trimesh(smooth.GetOutput())
+
+            # 5. Decimation & topological hole repair
+            mesh = _repair_and_decimate(mesh, target_reduction=target_reduction)
+
+            # Ensure normals and winding are consistent
+            trimesh.repair.fix_normals(mesh)
+            trimesh.repair.fix_winding(mesh)
+
+            # 6. Check the final patient-space geometry after existing repair.
+            patient_mesh = mesh.copy()
+            patient_mesh.apply_transform(local_to_patient)
+            validation = validate_mesh(patient_mesh.vertices, patient_mesh.faces)
+            mesh_vol = validation.signed_volume_mm3 if validation.volume_measurement_status == "provisional" else None
+            mesh_area = float(mesh.area) if validation.geometry_valid else None
+            if mesh_area is not None and not np.isfinite(mesh_area):
+                mesh_area = None
+
+            # 7. Multi-format export: .stl, .obj, .glb
+            stl_path = meshes_dir / f"{slug}.stl"
+            obj_path = meshes_dir / f"{slug}.obj"
+            glb_path = meshes_dir / f"{slug}.glb"
+
+            patient_mesh.export(str(stl_path), file_type="stl")
+            patient_mesh.export(str(obj_path), file_type="obj")
+
+            # Color mesh for GLB asset rendering
             try:
-                mc_mesh.visual.vertex_colors = [148, 163, 184, 255]  # Slate gray baseline
+                rgba = trimesh.visual.color.hex_to_rgba(color_hex)
+                mesh.visual.vertex_colors = rgba
             except Exception:
                 pass
-            mc_glb_path = meshes_dir / f"{slug}_mc_baseline.glb"
-            mc_mesh.apply_translation(origin)
-            mc_mesh.export(str(mc_glb_path), file_type="glb")
-            mesh_files["mc_baseline_glb"] = f"meshes/{slug}_mc_baseline.glb"
 
-        results.append({
-            "id": struct_id,
-            "name": name,
-            "slug": slug,
-            "volume_mm3": round(mesh_vol, 2),
-            "surface_area_mm2": round(mesh_area, 2),
-            "watertight": is_watertight,
-            "manifold": is_manifold,
-            "vertex_count": n_verts,
-            "face_count": n_faces,
-            "mesh_files": mesh_files,
-        })
+            # Keep the viewer's image-axis numerics (local mm + legacy origin).
+            # GLB is a display asset, not a patient-space or metre-scaled export.
+            mesh.apply_translation(origin)
+            mesh.export(str(glb_path), file_type="glb")
+
+            mesh_files: Dict[str, str] = {
+                "stl": f"meshes/{slug}.stl",
+                "obj": f"meshes/{slug}.obj",
+                "glb": f"meshes/{slug}.glb",
+            }
+
+            # 8. Optional unsmoothed Marching Cubes baseline
+            if include_marching_cubes_baseline:
+                mc = vtkMarchingCubes()
+                mc.SetInputData(vtk_img)
+                mc.SetValue(0, 0.5)
+                mc.Update()
+
+                mc_mesh = _polydata_to_trimesh(mc.GetOutput())
+                try:
+                    mc_mesh.visual.vertex_colors = [148, 163, 184, 255]  # Slate gray baseline
+                except Exception:
+                    pass
+                mc_glb_path = meshes_dir / f"{slug}_mc_baseline.glb"
+                mc_mesh.apply_translation(origin)
+                mc_mesh.export(str(mc_glb_path), file_type="glb")
+                mesh_files["mc_baseline_glb"] = f"meshes/{slug}_mc_baseline.glb"
+
+            results.append({
+                "id": struct_id,
+                "name": name,
+                "slug": slug,
+                "volume_mm3": round(mesh_vol, 2) if mesh_vol is not None and mesh_vol >= 0.005 else mesh_vol,
+                "surface_area_mm2": round(mesh_area, 2) if mesh_area is not None else None,
+                "watertight": bool(validation.closed_surface),
+                "manifold": bool(validation.geometry_valid and validation.closed_two_manifold),
+                "vertex_count": validation.vertex_count,
+                "face_count": validation.face_count,
+                "mesh_validation": validation.model_dump(),
+                "mesh_files": mesh_files,
+            })
+        except (IndexError, OSError, RuntimeError, ValueError) as exc:
+            logger.warning("Mesh generation or export failed for label %d (%s).", struct_id, type(exc).__name__)
+            results.append({
+                "id": struct_id, "name": name, "slug": slug, "volume_mm3": None, "surface_area_mm2": None,
+                "watertight": False, "manifold": False, "vertex_count": 0, "face_count": 0, "mesh_files": {},
+                "mesh_validation": MeshValidationReport(
+                    validation_status="not_checked",
+                    warnings=["Mesh generation or export failed; regenerate this structure to inspect its geometry."],
+                ).model_dump(),
+            })
 
     return results

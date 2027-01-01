@@ -75,7 +75,7 @@ function useScrollReveal<T extends HTMLElement = HTMLDivElement>() {
 /**
  * Apple-Level Interactive "Slice-to-Solid" Showcase for the Hero.
  * Demonstrates SliceM transforming 2D DICOM axial slice contours into a silky,
- * watertight 3D anatomical solid via real-time clipping-plane scan reveal.
+ * illustrative 3D anatomical surface via real-time clipping-plane scan reveal.
  */
 const HeroShowcase3D: React.FC = () => {
   const mountRef = useRef<HTMLDivElement>(null);
@@ -226,7 +226,7 @@ const HeroShowcase3D: React.FC = () => {
     const vesselMesh = new THREE.Mesh(vesselGeo, vesselMat);
     modelGroup.add(vesselMesh);
 
-    // Taubin Curvature Wireframe Lattice Overlay
+    // Wireframe overlay for the illustrative surface
     const wireMat = new THREE.MeshBasicMaterial({
       color: 0x38bdf8,
       wireframe: true,
@@ -532,7 +532,7 @@ const HeroShowcase3D: React.FC = () => {
                   : 'text-[#86868B] hover:text-[#F5F5F7] font-medium'
               }`}
             >
-              {m === 'scan' ? 'Live Scan' : m === 'slices' ? 'DICOM Slices' : '2-Manifold Solid'}
+              {m === 'scan' ? 'Live Scan' : m === 'slices' ? 'DICOM Slices' : '3D Surface'}
             </button>
           ))}
         </div>
@@ -631,10 +631,10 @@ export const LandingFrontage: React.FC<LandingFrontageProps> = ({
     {
       num: '05',
       name: 'Inspect',
-      headline: 'Watertight CAD & clinical PDF.',
-      leadIn: 'Curvature-preserving surfaces.',
-      desc: 'Extracts zero-shrinkage 2-manifold STL/GLB models and 1-page A4 clinical executive reports.',
-      metric: '0% Volume Shrinkage',
+      headline: 'Mesh checks & A4 report.',
+      leadIn: 'Windowed-sinc smoothing.',
+      desc: 'Checks indexed topology and exports STL, OBJ, GLB, and a one-page A4 summary.',
+      metric: 'Edge & Vertex Checks',
     },
   ];
 
@@ -659,7 +659,7 @@ export const LandingFrontage: React.FC<LandingFrontageProps> = ({
           </h1>
 
           <p className="text-base sm:text-lg text-[#86868B] max-w-2xl mx-auto leading-relaxed font-normal">
-            Automated DICOM verification, middle-anchor deskew, and watertight 2-manifold surfaces with zero volume shrinkage.
+            Automated DICOM verification, deskewing, and topology checks for reconstructed 3D surfaces.
           </p>
 
           <div className="pt-1 flex items-center justify-center gap-4 flex-wrap">
@@ -862,34 +862,34 @@ export const LandingFrontage: React.FC<LandingFrontageProps> = ({
             </div>
           </div>
 
-          {/* ─── Slide 3: Zero-Shrinkage Taubin Meshes ─────────────────── */}
+          {/* ─── Slide 3: Surface Smoothing and Checks ─────────────────── */}
           <div className="w-[88vw] sm:w-[82vw] max-w-[1040px] shrink-0 snap-center min-h-[500px] md:min-h-[560px] rounded-[28px] bg-[#141416] border border-white/[0.06] p-8 md:p-12 flex flex-col justify-between relative overflow-hidden group">
             <div className="max-w-[540px] space-y-2 z-10">
               <h3 className="text-2xl sm:text-3xl md:text-4xl font-semibold text-[#F5F5F7] tracking-tight">
-                Zero-shrinkage Taubin meshes.
+                Windowed-sinc surface smoothing.
               </h3>
               <p className="text-sm sm:text-base text-[#86868B] leading-relaxed font-normal">
-                Two-pass Taubin filtering smooths stair-steps while preserving 99.96% true anatomical volume.
+                VTK windowed-sinc smoothing softens stair-stepping. Mesh volume may differ from voxel volume.
               </p>
             </div>
 
             <div className="my-auto py-4 sm:py-6 grid grid-cols-1 sm:grid-cols-2 gap-4 w-full max-w-[620px] mx-auto">
               <div className="p-4 rounded-2xl bg-black/60 border border-red-500/20 space-y-2.5">
                 <div className="flex items-center justify-between text-xs font-mono">
-                  <span className="text-red-400 font-semibold">Standard Laplacian</span>
-                  <span className="text-red-400">-8.4% ΔV</span>
+                  <span className="text-red-400 font-semibold">Voxel Boundary</span>
+                  <span className="text-red-400">Example</span>
                 </div>
                 <svg className="w-full h-20" viewBox="0 0 160 70" fill="none">
                   <path d="M 10 60 L 30 60 L 30 40 L 60 40 L 60 20 L 100 20 L 100 40 L 130 40 L 130 60 L 150 60" stroke="#EF4444" strokeWidth="2" />
                   <path d="M 10 60 L 30 60 L 30 40 L 60 40 L 60 20 L 100 20 L 100 40 L 130 40 L 130 60 L 150 60 L 150 68 L 10 68 Z" fill="rgba(239,68,68,0.12)" />
                 </svg>
-                <span className="text-[11px] text-[#86868B] block">Volume shrinkage &amp; pole erosion</span>
+                <span className="text-[11px] text-[#86868B] block">Stair-stepped surface profile</span>
               </div>
 
               <div className="p-4 rounded-2xl bg-black/60 border border-[#30D158]/30 space-y-2.5">
                 <div className="flex items-center justify-between text-xs font-mono">
-                  <span className="text-[#30D158] font-semibold">Taubin Curvature</span>
-                  <span className="text-[#30D158]">0.0% ΔV</span>
+                  <span className="text-[#30D158] font-semibold">VTK Windowed-Sinc</span>
+                  <span className="text-[#30D158]">Example</span>
                 </div>
                 <svg className="w-full h-20" viewBox="0 0 160 70" fill="none">
                   <path d="M 10 60 Q 50 18 80 18 Q 110 18 150 60" stroke="#30D158" strokeWidth="2.2" />
@@ -897,13 +897,13 @@ export const LandingFrontage: React.FC<LandingFrontageProps> = ({
                   <line x1="45" y1="36" x2="115" y2="36" stroke="#30D158" strokeWidth="0.8" strokeDasharray="3 2" />
                   <line x1="80" y1="18" x2="80" y2="68" stroke="#30D158" strokeWidth="0.8" strokeDasharray="3 2" />
                 </svg>
-                <span className="text-[11px] text-[#86868B] block">Watertight 2-manifold boundary</span>
+                <span className="text-[11px] text-[#86868B] block">Smoothed surface profile</span>
               </div>
             </div>
 
             <div className="border-t border-white/10 pt-4 flex items-center justify-between text-xs font-mono text-[#86868B] z-10">
-              <span>λ = +0.50 · μ = -0.53</span>
-              <span className="text-[#30D158] font-semibold">Watertight 2-Manifold (Zero Loss)</span>
+              <span>VTK surface filter</span>
+              <span className="text-[#30D158] font-semibold">Edge &amp; Vertex-Link Checks</span>
             </div>
           </div>
 
@@ -914,7 +914,7 @@ export const LandingFrontage: React.FC<LandingFrontageProps> = ({
                 Clinical PDF in one click.
               </h3>
               <p className="text-sm sm:text-base text-[#86868B] leading-relaxed font-normal">
-                Instant A4 report with orthogonal triptych, HU statistics, and watertight CAD models.
+                A4 report with orthogonal views, intensity statistics, and mesh check results.
               </p>
             </div>
 
@@ -955,8 +955,8 @@ export const LandingFrontage: React.FC<LandingFrontageProps> = ({
                     <span>PASS (0.00 mm)</span>
                   </div>
                   <div className="flex justify-between text-[#30D158]">
-                    <span>✓ 2-Manifold Mesh Boundary</span>
-                    <span>WATERTIGHT</span>
+                    <span>Example Mesh Topology</span>
+                    <span>EDGE-CLOSED</span>
                   </div>
                 </div>
               </div>
@@ -1028,19 +1028,19 @@ export const LandingFrontage: React.FC<LandingFrontageProps> = ({
 
           <div className="border-t border-white/10 pt-6 sm:pt-8 space-y-2">
             <div className="text-5xl sm:text-6xl lg:text-7xl font-semibold tracking-tight text-[#F5F5F7] font-mono tabular-nums leading-none">
-              0%
+              Sinc
             </div>
             <p className="text-sm sm:text-base text-[#86868B] leading-snug">
-              Volume shrinkage with Taubin smoothing
+              VTK windowed-sinc surface smoothing
             </p>
           </div>
 
           <div className="border-t border-white/10 pt-6 sm:pt-8 space-y-2">
             <div className="text-4xl sm:text-5xl lg:text-6xl font-semibold tracking-tight text-[#F5F5F7] font-mono tabular-nums leading-none whitespace-nowrap">
-              2-Manifold
+              Topology
             </div>
             <p className="text-sm sm:text-base text-[#86868B] leading-snug">
-              Watertight STL, GLB, and OBJ exports
+              Mesh checks with STL, GLB, and OBJ export
             </p>
           </div>
 
@@ -1068,7 +1068,7 @@ export const LandingFrontage: React.FC<LandingFrontageProps> = ({
               From slices to solids.
             </h2>
             <p className="text-base text-[#86868B] max-w-xl mx-auto">
-              Step through the mathematical pipeline from uncalibrated DICOM to watertight solids.
+              Step through the reconstruction pipeline from DICOM to mesh inspection.
             </p>
 
             {/* Apple-style Segmented Pill Control (Locked single row) */}
@@ -1180,14 +1180,14 @@ export const LandingFrontage: React.FC<LandingFrontageProps> = ({
                       report.pdf (A4)
                     </div>
                     <div className="px-3 py-1.5 rounded-xl bg-[#161617] border border-white/10 text-[#30D158]">
-                      solids.stl (Print)
+                      solids.stl (Mesh)
                     </div>
                     <div className="px-3 py-1.5 rounded-xl bg-[#161617] border border-white/10 text-[#F5F5F7]">
                       scene.glb (Web3D)
                     </div>
                   </div>
                   <span className="text-xs font-mono text-[#86868B] block">
-                    Watertight Flying Edges Meshing with Volume-Preserving Taubin Smoothing
+                    Flying Edges extraction, VTK windowed-sinc smoothing, and indexed topology checks
                   </span>
                 </div>
               )}

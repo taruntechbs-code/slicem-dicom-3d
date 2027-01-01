@@ -8,8 +8,8 @@ import { api } from '../lib/api';
 import { getStructureColor } from '../lib/colors';
 
 /**
- * Volume-preserving Laplacian Taubin smoothing filter (iterations=2, lambda=0.5, mu=-0.53).
- * Eliminates CT stair-stepping ridges on 3D surfaces without shrinkage.
+ * Viewer-only Taubin smoothing (iterations=2, lambda=0.5, mu=-0.53).
+ * Softens stair-stepping on the displayed surface.
  */
 function applyTaubinSmoothingToGeometry(
   geometry: THREE.BufferGeometry,
@@ -429,9 +429,9 @@ export const MeshViewport3D: React.FC<MeshViewport3DProps> = ({
               ? 'bg-[#1C1C1E]/80 hover:bg-[#2C2C2E] text-[#30D158] border-white/[0.08]'
               : 'bg-[#1C1C1E]/80 hover:bg-[#2C2C2E] text-[#FF9F0A] border-white/[0.08]'
           }`}
-          title="Toggle Taubin Volume-Preserving Smoothing vs Raw Voxel Geometry"
+          title="Toggle viewer-only Taubin smoothing"
         >
-          {isSmoothed ? 'Smooth (Taubin)' : 'Raw Voxel'}
+          {isSmoothed ? 'Smooth (Taubin)' : 'Base Mesh'}
         </button>
 
         <button
