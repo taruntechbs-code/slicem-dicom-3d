@@ -7,6 +7,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     OMP_NUM_THREADS=2 \
     MKL_NUM_THREADS=2 \
     PORT=7860 \
+    SLICEM_PUBLIC_DEMO=1 \
     SLICEM_WORKSPACE_DIR=/tmp/slicem_data
 
 # Install system dependencies required by VTK, OpenGL, SimpleITK, Pillow, and health checks
@@ -20,8 +21,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Hugging Face Spaces runs containers as non-root user UID 1000
 RUN useradd -m -u 1000 user && \
-    mkdir -p /tmp/slicem_data /app && \
-    chmod -R 777 /tmp/slicem_data
+    mkdir -p /tmp/slicem_data /app
 
 WORKDIR /app/backend
 
@@ -39,7 +39,7 @@ COPY backend/ /app/backend/
 
 # Ensure workspace and application files are accessible by non-root user
 RUN chown -R user:user /app /tmp/slicem_data && \
-    chmod -R 777 /app /tmp/slicem_data
+    chmod 700 /tmp/slicem_data
 
 USER user
 

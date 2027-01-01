@@ -41,11 +41,11 @@ cleanup() {
 trap cleanup SIGINT SIGTERM EXIT
 
 # 1. Start FastAPI Backend
-echo "--> Starting FastAPI Backend on http://0.0.0.0:8000..."
+echo "--> Starting FastAPI Backend on http://127.0.0.1:8000..."
 (
     cd "$BACKEND_DIR"
     export PYTHONPATH="$BACKEND_DIR"
-    exec "$VENV_UVICORN" app.main:app --host 0.0.0.0 --port 8000 --reload
+    exec "$VENV_UVICORN" app.main:app --host 127.0.0.1 --port 8000 --reload
 ) &
 BACKEND_PID=$!
 

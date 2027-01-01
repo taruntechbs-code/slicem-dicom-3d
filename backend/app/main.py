@@ -29,6 +29,14 @@ if extra_origins:
         if cleaned and cleaned not in origins:
             origins.append(cleaned)
 
+@app.middleware("http")
+async def prevent_case_caching(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/api/cases"):
+        response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,

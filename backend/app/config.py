@@ -16,7 +16,7 @@ else:
     WORKSPACE_DIR = REPO_ROOT / "workspace"
 
 # Server configuration
-HOST = os.getenv("SLICEM_HOST", "0.0.0.0")
+HOST = os.getenv("SLICEM_HOST", "127.0.0.1")
 PORT = int(os.getenv("PORT", os.getenv("SLICEM_PORT", "8000")))
 DEBUG = os.getenv("SLICEM_DEBUG", "true").lower() in ("1", "true", "yes")
 
@@ -48,4 +48,9 @@ def ensure_workspace() -> Path:
     """Ensure the workspace directory exists and return its path."""
     WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
     return WORKSPACE_DIR
+
+
+def public_demo() -> bool:
+    """Public Spaces are synthetic-only. Use a private, controlled backend for DICOM."""
+    return bool(os.getenv("SPACE_ID")) or os.getenv("SLICEM_PUBLIC_DEMO", "").lower() in {"1", "true", "yes"}
 

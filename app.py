@@ -22,12 +22,13 @@ os.environ.setdefault("TOTALSEG_DISABLE_STATS", "1")
 os.environ.setdefault("OMP_NUM_THREADS", "2")
 os.environ.setdefault("MKL_NUM_THREADS", "2")
 os.environ.setdefault("SLICEM_WORKSPACE_DIR", "/tmp/slicem_data")
+os.environ.setdefault("SLICEM_PUBLIC_DEMO", "1")
 
 # Ensure writable data directory exists for non-root execution
 data_dir = Path(os.environ["SLICEM_WORKSPACE_DIR"])
 try:
     data_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(data_dir, 0o777)
+    os.chmod(data_dir, 0o700)
 except Exception:
     pass
 

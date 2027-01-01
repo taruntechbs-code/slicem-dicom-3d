@@ -353,7 +353,7 @@ def _render_orthogonal_composite(
     return buf.getvalue(), (mid_z, mid_y, mid_x)
 
 
-def generate_case_pdf(case_dir: Path) -> bytes:
+def generate_case_pdf(case_dir: Path, *, save: bool = True) -> bytes:
     """Render a clean, publication-grade executive one-page A4 PDF case summary.
 
     Styled after Apple native Health/Pro clinical interface:
@@ -919,9 +919,10 @@ def generate_case_pdf(case_dir: Path) -> bytes:
     assert pdf.page_no() == 1, f"Expected strictly 1 page report, got {pdf.page_no()}"
 
     pdf_bytes = bytes(pdf.output())
-    try:
-        (case_dir / "report.pdf").write_bytes(pdf_bytes)
-    except Exception as e:
-        logger.warning("Could not persist report.pdf to case directory: %s", e)
+    if save:
+        try:
+            (case_dir / "report.pdf").write_bytes(pdf_bytes)
+        except OSError as exc:
+            logger.warning("Could not persist case PDF (%s).", type(exc).__name__)
 
     return pdf_bytes

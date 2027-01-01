@@ -1,17 +1,21 @@
 """API routes for health check, phantom generation, series upload, geometry correction, and case management."""
 
+from dataclasses import replace
 from datetime import datetime
 import io
 import json
 import logging
+import re
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import shutil
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
 import zipfile
 
-from fastapi import APIRouter, BackgroundTasks, File, HTTPException, Query, Response, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, File, HTTPException, Query, Request, Response, UploadFile, status
+from fastapi.routing import APIRoute
 import numpy as np
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
@@ -19,6 +23,9 @@ import SimpleITK as sitk
 
 from app import config
 from app.core.analytics import compute_structure_analytics
+from app.core.case_storage import (
+    CORRECTED, JOB, JOURNAL, MESHED, REPORT, SEGMENTED, CaseBusy, lock_case, publish_case, stage_case, write_job,
+)
 from app.core.geometry import (
     DicomIngestionError,
     analyze_dicom_series,
@@ -48,7 +55,71 @@ from app.validation.benchmark_storage import RUN_ID, benchmark_directory, read_s
 
 logger = logging.getLogger("slicem.api")
 
-router = APIRouter(tags=["cases"])
+CASE_ID = re.compile(r"[a-zA-Z0-9_-]{1,100}")
+ACQUISITION = ("geometry_meta.json", REPORT)
+UPLOAD_LIMIT = 256 * 1024**2
+EXTRACTED_LIMIT = 768 * 1024**2
+MAX_UPLOAD_ENTRIES = 4096
+
+
+def _case_visible(case_dir: Path) -> bool:
+    if not case_dir.is_dir() or case_dir.is_symlink() or not CASE_ID.fullmatch(case_dir.name):
+        return False
+    if not config.public_demo():
+        return True
+    try:
+        meta = json.loads((case_dir / "geometry_meta.json").read_text(encoding="utf-8"))
+        return meta.get("synthetic_phantom") is True
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def _case_lock(case_dir: Path, exclusive: bool):
+    try:
+        return lock_case(case_dir, exclusive=exclusive)
+    except CaseBusy as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+class CaseRoute(APIRoute):
+    def get_route_handler(self):
+        base_handler = super().get_route_handler()
+
+        async def handle(request):
+            case_id = request.path_params.get("case_id")
+            if self.name == "upload_dicom_series":
+                if config.public_demo():
+                    raise HTTPException(status_code=403, detail="DICOM uploads require a private backend. Public demos use synthetic cases.")
+                length = request.headers.get("content-length")
+                if length and length.isdecimal() and int(length) > UPLOAD_LIMIT + 1024**2:
+                    raise HTTPException(status_code=413, detail="The DICOM upload exceeds the size limit.")
+                received = 0
+                receive = request.receive
+
+                async def bounded_receive():
+                    nonlocal received
+                    message = await receive()
+                    received += len(message.get("body", b""))
+                    if received > UPLOAD_LIMIT + 1024**2:
+                        raise HTTPException(status_code=413, detail="The DICOM upload exceeds the size limit.")
+                    return message
+
+                request = Request(request.scope, receive=bounded_receive)
+            if case_id is None:
+                return await base_handler(request)
+            case = config.WORKSPACE_DIR / case_id
+            if not CASE_ID.fullmatch(case_id) or not _case_visible(case):
+                raise HTTPException(status_code=404, detail="Case not found.")
+            if self.name in {"start_segmentation", "get_segmentation_status"}:
+                return await base_handler(request)
+            # In-memory responses finish reading before this lock is released.
+            with _case_lock(case, exclusive=request.method == "POST"):
+                return await base_handler(request)
+
+        return handle
+
+
+router = APIRouter(tags=["cases"], route_class=CaseRoute)
 
 
 def _present_case_report(case_dir: Path, report: CaseReport) -> CaseReport:
@@ -111,6 +182,11 @@ def get_health() -> HealthResponse:
     return HealthResponse(status="ok", service="slicem-backend", version="0.1.0")
 
 
+@router.get("/capabilities")
+def get_capabilities() -> dict[str, bool]:
+    return {"accepts_dicom_uploads": not config.public_demo()}
+
+
 @router.get("/cases", response_model=List[CaseReport])
 def list_cases() -> List[CaseReport]:
     """Scan workspace/ and return all valid CaseReport objects.
@@ -124,7 +200,7 @@ def list_cases() -> List[CaseReport]:
         return valid_cases
 
     for item in sorted(workspace.iterdir()):
-        if item.is_dir():
+        if _case_visible(item) and not (item / JOURNAL).exists():
             report_file = item / "report.json"
             if report_file.is_file():
                 try:
@@ -144,7 +220,7 @@ def create_phantom_case(req: PhantomGenerateRequest) -> CaseReport:
     workspace = config.WORKSPACE_DIR
     config.ensure_workspace()
 
-    case_id = f"PHANTOM-{uuid.uuid4().hex[:8].upper()}"
+    case_id = f"PHANTOM-{uuid.uuid4().hex.upper()}"
     case_dir = workspace / case_id
     raw_dicom_dir = case_dir / "raw_dicom"
     raw_dicom_dir.mkdir(parents=True, exist_ok=True)
@@ -175,52 +251,57 @@ def create_phantom_case(req: PhantomGenerateRequest) -> CaseReport:
     return report
 
 
-@router.post("/cases/upload", response_model=CaseReport)
-async def upload_dicom_series(files: List[UploadFile] = File(...)) -> CaseReport:
-    """Upload either multiple .dcm files or a single .zip archive containing DICOM slices."""
-    workspace = config.WORKSPACE_DIR
-    config.ensure_workspace()
+def _copy_upload(source, path: Path, remaining: int) -> int:
+    with path.open("wb") as destination:
+        while chunk := source.read(1024**2):
+            remaining -= len(chunk)
+            if remaining < 0:
+                raise HTTPException(status_code=413, detail="The extracted DICOM upload exceeds the size limit.")
+            destination.write(chunk)
+    return remaining
 
-    case_id = f"UPLOAD-{uuid.uuid4().hex[:8].upper()}"
-    case_dir = workspace / case_id
-    raw_dicom_dir = case_dir / "raw_dicom"
-    raw_dicom_dir.mkdir(parents=True, exist_ok=True)
+
+@router.post("/cases/upload", response_model=CaseReport)
+def upload_dicom_series(files: List[UploadFile] = File(...)) -> CaseReport:
+    """Stage bounded DICOM input using generated filenames."""
+    if config.public_demo():
+        raise HTTPException(status_code=403, detail="DICOM uploads require a private backend.")
+    if len(files) > MAX_UPLOAD_ENTRIES or sum(file.size or 0 for file in files) > UPLOAD_LIMIT:
+        raise HTTPException(status_code=413, detail="The DICOM upload exceeds its size or file-count limit.")
+    workspace = config.ensure_workspace()
+    case_id = f"UPLOAD-{uuid.uuid4().hex.upper()}"
 
     try:
-        for upload_index, uploaded in enumerate(files):
-            filename = uploaded.filename or "unknown.dcm"
-            content = await uploaded.read()
-            upload_dir = raw_dicom_dir / str(upload_index)
+        with TemporaryDirectory(dir=workspace, prefix=".upload-") as temporary:
+            case_dir = Path(temporary) / case_id
+            raw = case_dir / "raw_dicom"
+            raw.mkdir(parents=True)
+            remaining = EXTRACTED_LIMIT
+            entries = len(files)
+            for number, uploaded in enumerate(files):
+                filename = uploaded.filename or "unknown.dcm"
+                if filename.lower().endswith(".zip"):
+                    with zipfile.ZipFile(uploaded.file) as archive:
+                        members = archive.infolist()
+                        entries += len(members)
+                        if entries > MAX_UPLOAD_ENTRIES or sum(m.file_size for m in members) > remaining:
+                            raise HTTPException(status_code=413, detail="The archive exceeds its expanded size or entry limit.")
+                        for index, member in enumerate(members):
+                            if member.is_dir() or is_ignored_dicom_candidate(member.filename):
+                                continue
+                            with archive.open(member) as source:
+                                remaining = _copy_upload(source, raw / f"{number:04d}_{index:04d}.dcm", remaining)
+                elif not is_ignored_dicom_candidate(filename):
+                    remaining = _copy_upload(uploaded.file, raw / f"{number:04d}.dcm", remaining)
 
-            if filename.lower().endswith(".zip"):
-                with zipfile.ZipFile(io.BytesIO(content)) as z:
-                    for member_index, member in enumerate(z.infolist()):
-                        if member.is_dir() or is_ignored_dicom_candidate(member.filename):
-                            continue
-                        # Preserve every candidate, even when archive members share a basename.
-                        target_path = upload_dir / str(member_index) / Path(member.filename).name
-                        target_path.parent.mkdir(parents=True, exist_ok=True)
-                        with z.open(member) as source, target_path.open("wb") as dest:
-                            shutil.copyfileobj(source, dest)
-            else:
-                if is_ignored_dicom_candidate(filename):
-                    continue
-                upload_dir.mkdir()
-                (upload_dir / Path(filename).name).write_bytes(content)
-
-        report = analyze_dicom_series(
-            dicom_dir=raw_dicom_dir,
-            case_dir=case_dir,
-            case_id=case_id,
-        )
-        return report
-
-    except Exception as exc:
-        logger.debug("DICOM upload could not be staged or processed (%s)", type(exc).__name__)
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Could not read or process the uploaded DICOM files. Check that the files and ZIP archive are readable.",
-        ) from exc
+            report = analyze_dicom_series(raw, case_dir, case_id)
+            case_dir.rename(workspace / case_id)
+            return report
+    except HTTPException:
+        raise
+    except (OSError, RuntimeError, ValueError, zipfile.BadZipFile) as exc:
+        logger.warning("DICOM upload could not be processed (%s).", type(exc).__name__)
+        raise HTTPException(status_code=422, detail="Could not process the uploaded DICOM files.") from exc
 
 
 def _require_accepted_ingestion(case_id: str) -> CaseReport:
@@ -236,12 +317,17 @@ def _require_accepted_ingestion(case_id: str) -> CaseReport:
 @router.post("/cases/{case_id}/correct", response_model=CaseReport)
 def run_correction(case_id: str, req: CorrectionRequest) -> CaseReport:
     """Run Phase 2 tilt deskew, isotropic resampling, and slice-to-slice motion correction."""
-    time_start = time.time()
-    workspace = config.WORKSPACE_DIR
-    case_dir = workspace / case_id
-
+    case = config.WORKSPACE_DIR / case_id
     case_report = _require_accepted_ingestion(case_id)
-    report_file = case_dir / "report.json"
+    with stage_case(case, ("volume_raw.npy", *ACQUISITION)) as stage:
+        report = _correct_case(stage, case_report, req)
+        publish_case(case, stage, (*CORRECTED, REPORT), (*SEGMENTED, *MESHED, JOB))
+        return report
+
+
+def _correct_case(case_dir: Path, case_report: CaseReport, req: CorrectionRequest) -> CaseReport:
+    time_start = time.perf_counter()
+    report_file = case_dir / REPORT
 
     # 1. Tilt Deskew & Isotropic Resampling
     try:
@@ -254,7 +340,7 @@ def run_correction(case_id: str, req: CorrectionRequest) -> CaseReport:
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Tilt deskew / isotropic resampling failed: {exc}",
+            detail="Tilt deskew or isotropic resampling failed.",
         ) from exc
 
     # 2. Optional simulated motion injection (for demonstration/testing)
@@ -290,7 +376,7 @@ def run_correction(case_id: str, req: CorrectionRequest) -> CaseReport:
             "status": "PASS",
         }
 
-    elapsed_sec = round(time.time() - time_start, 3)
+    elapsed_sec = round(time.perf_counter() - time_start, 3)
 
     # 4. Update CaseReport
     case_report.geometry.isotropic_spacing_mm = req.isotropic_spacing_mm
@@ -303,11 +389,13 @@ def run_correction(case_id: str, req: CorrectionRequest) -> CaseReport:
     case_report.stage_timings_sec["correct"] = elapsed_sec
 
     # Update overall status
-    if case_report.status != "fail":
-        if case_report.geometry.status == "WARN" or case_report.motion.status == "WARN":
-            case_report.status = "warn"
-        else:
-            case_report.status = "pass"
+    case_report.status = "warn" if "WARN" in (case_report.geometry.status, case_report.motion.status) else "pass"
+
+    # Derived artifacts are invalidated when the new corrected grid is published.
+    case_report.segmentation = type(case_report.segmentation)(status="PENDING")
+    case_report.structures = []
+    for key in ("segment", "mesh_and_analytics"):
+        case_report.stage_timings_sec.pop(key, None)
 
     # Persist updated report.json
     with open(report_file, "w", encoding="utf-8") as f:
@@ -363,7 +451,7 @@ def get_slice_preview(case_id: str, slice_idx: int) -> Response:
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to load volume: {exc}",
+            detail="Failed to load the case volume.",
         ) from exc
 
     num_slices = volume.shape[0]
@@ -379,7 +467,7 @@ def get_slice_preview(case_id: str, slice_idx: int) -> Response:
     return Response(
         content=png_bytes,
         media_type="image/png",
-        headers={"Cache-Control": "public, max-age=3600", "X-Slice-Count": str(num_slices)},
+        headers={"Cache-Control": "private, no-store", "X-Slice-Count": str(num_slices)},
     )
 
 
@@ -461,7 +549,7 @@ def get_orthogonal_slice(case_id: str, stage: str, axis: str, index: int) -> Res
         content=png_bytes,
         media_type="image/png",
         headers={
-            "Cache-Control": "public, max-age=3600",
+            "Cache-Control": "private, no-store",
             "X-Slice-Count": str(total_slices),
             "Access-Control-Expose-Headers": "X-Slice-Count",
         },
@@ -499,7 +587,6 @@ def _update_segment_job(
     error: Optional[str] = None,
 ) -> None:
     """Persist lightweight segmentation job status to workspace/{case_id}/segment_job.json."""
-    job_file = case_dir / "segment_job.json"
     data = {
         "status": job_status,
         "progress": progress,
@@ -507,8 +594,7 @@ def _update_segment_job(
         "error": error,
         "updated_at": datetime.utcnow().isoformat(),
     }
-    with open(job_file, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+    write_job(case_dir, data)
 
 
 def _get_segment_job(case_dir: Path) -> Dict[str, Any]:
@@ -528,79 +614,74 @@ def _get_segment_job(case_dir: Path) -> Dict[str, Any]:
     }
 
 
-def _run_segment_task(
-    case_dir: Path,
-    engine: str,
-    roi_subset: Optional[List[str]],
-    task: Optional[str] = None,
-    plan: Optional[SegmentationPlan] = None,
-) -> None:
-    """Background worker for asynchronous anatomical segmentation."""
+def _segment_case(
+    case_dir: Path, engine: str, roi_subset: Optional[List[str]],
+    task: Optional[str], plan: Optional[SegmentationPlan] = None,
+) -> CaseReport:
     def callback(pct: int, msg: str) -> None:
-        _update_segment_job(case_dir, "running", pct, msg)
+        _update_segment_job(case_dir, "running", min(pct, 99), msg)
 
-    try:
-        _update_segment_job(case_dir, "running", 5, "Starting segmentation background task...")
+    _update_segment_job(case_dir, "running", 5, "Starting segmentation.")
+    with stage_case(case_dir, (*CORRECTED, *ACQUISITION)) as stage:
         if plan is None:
-            run_segmentation(case_dir, engine=engine, roi_subset=roi_subset, job_callback=callback, task=task)
+            report = run_segmentation(stage, engine=engine, roi_subset=roi_subset, job_callback=callback, task=task)
         else:
-            execute_segmentation(plan, callback)
-        _update_segment_job(case_dir, "completed", 100, "Segmentation completed successfully.")
-    except (SegmentationRequestError, SegmentationResultError) as exc:
-        _update_segment_job(case_dir, "failed", 100, str(exc), error=str(exc))
-    except Exception as exc:
-        logger.error("Unexpected segmentation task failure (%s).", type(exc).__name__)
-        message = "Segmentation failed unexpectedly."
-        _update_segment_job(case_dir, "failed", 100, message, error=message)
+            report = execute_segmentation(replace(plan, volume_path=stage / plan.volume_path.name), callback)
+        report.stage_timings_sec.pop("mesh_and_analytics", None)
+        (stage / REPORT).write_text(report.model_dump_json(indent=2), encoding="utf-8")
+        publish_case(case_dir, stage, (*SEGMENTED, REPORT), MESHED)
+    _update_segment_job(case_dir, "completed", 100, "Segmentation completed successfully.")
+    return report
+
+
+def _run_segment_task(
+    case_dir: Path, engine: str, roi_subset: Optional[List[str]], task: Optional[str] = None,
+    plan: Optional[SegmentationPlan] = None, lease=None,
+) -> None:
+    with lease if lease is not None else lock_case(case_dir, exclusive=True):
+        try:
+            _segment_case(case_dir, engine, roi_subset, task, plan)
+        except (SegmentationRequestError, SegmentationResultError) as exc:
+            _update_segment_job(case_dir, "failed", 100, str(exc), error=str(exc))
+        except Exception as exc:
+            logger.error("Unexpected segmentation task failure (%s).", type(exc).__name__)
+            _update_segment_job(case_dir, "failed", 100, "Segmentation failed unexpectedly.", error="Segmentation failed unexpectedly.")
 
 
 @router.post("/cases/{case_id}/segment")
 def start_segmentation(
-    case_id: str,
-    req: SegmentRequest = SegmentRequest(),
-    sync: Optional[bool] = Query(None),
-    background_tasks: BackgroundTasks = BackgroundTasks(),
+    case_id: str, background_tasks: BackgroundTasks,
+    req: SegmentRequest = SegmentRequest(), sync: Optional[bool] = Query(None),
 ) -> Any:
-    """Launch multi-organ segmentation for the specified case.
-
-    Supports synchronous execution (sync=True) for immediate response/testing,
-    or asynchronous BackgroundTasks execution returning a job ticket.
-    """
-    workspace = config.WORKSPACE_DIR
-    case_dir = workspace / case_id
-
-    report = _require_accepted_ingestion(case_id)
+    """Validate and run or queue an exclusive segmentation operation."""
+    case_dir = config.WORKSPACE_DIR / case_id
+    lease = _case_lock(case_dir, exclusive=True)
+    transferred = False
     try:
-        plan = prepare_segmentation(case_dir, req.engine, req.roi_subset, req.task, report=report)
-    except SegmentationRequestError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
-    is_sync = req.sync if sync is None else sync
-
-    if is_sync:
-        _update_segment_job(case_dir, "running", 5, "Starting synchronous segmentation...")
+        report = _require_accepted_ingestion(case_id)
         try:
-            report = execute_segmentation(plan)
-            _update_segment_job(case_dir, "completed", 100, "Segmentation completed successfully.")
-            return report
-        except (SegmentationRequestError, SegmentationResultError) as exc:
-            _update_segment_job(case_dir, "failed", 100, str(exc), error=str(exc))
+            plan = prepare_segmentation(case_dir, req.engine, req.roi_subset, req.task, report=report)
+        except SegmentationRequestError as exc:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
-        except Exception as exc:
-            logger.error("Unexpected segmentation failure (%s).", type(exc).__name__)
-            message = "Segmentation failed unexpectedly."
-            _update_segment_job(case_dir, "failed", 100, message, error=message)
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=message,
-            ) from exc
-
-    # Async background task execution
-    _update_segment_job(case_dir, "queued", 0, "Segmentation queued.")
-    background_tasks.add_task(_run_segment_task, case_dir, req.engine, req.roi_subset, req.task, plan)
-    return {
-        "case_id": case_id,
-        "job_status": _get_segment_job(case_dir),
-    }
+        is_sync = req.sync if sync is None else sync
+        if is_sync:
+            try:
+                return _segment_case(case_dir, req.engine, req.roi_subset, req.task, plan)
+            except (SegmentationRequestError, SegmentationResultError) as exc:
+                _update_segment_job(case_dir, "failed", 100, str(exc), error=str(exc))
+                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+            except (OSError, RuntimeError, ValueError) as exc:
+                logger.error("Unexpected segmentation failure (%s).", type(exc).__name__)
+                message = "Segmentation failed unexpectedly."
+                _update_segment_job(case_dir, "failed", 100, message, error=message)
+                raise HTTPException(status_code=500, detail=message) from exc
+        _update_segment_job(case_dir, "queued", 0, "Segmentation queued.")
+        background_tasks.add_task(_run_segment_task, case_dir, req.engine, req.roi_subset, req.task, plan, lease)
+        transferred = True
+        return {"case_id": case_id, "job_status": _get_segment_job(case_dir)}
+    finally:
+        if not transferred:
+            lease.close()
 
 
 @router.get("/cases/{case_id}/segment/status")
@@ -617,6 +698,17 @@ def get_segmentation_status(case_id: str) -> Dict[str, Any]:
 
     job_data = _get_segment_job(case_dir)
     report_data = None
+    if (case_dir / JOURNAL).exists():
+        raise HTTPException(status_code=409, detail="Case publication was interrupted.")
+    if job_data.get("status") in {"queued", "running"}:
+        try:
+            with lock_case(case_dir, exclusive=False):
+                job_data = _get_segment_job(case_dir)
+                if job_data.get("status") in {"queued", "running"}:
+                    message = "The previous segmentation worker stopped. Start segmentation again."
+                    job_data = {**job_data, "status": "failed", "message": message, "error": message}
+        except CaseBusy:
+            pass
 
     if job_data.get("status") == "completed":
         report_file = case_dir / "report.json"
@@ -782,7 +874,7 @@ def get_overlay_slice(
         content=png_bytes,
         media_type="image/png",
         headers={
-            "Cache-Control": "public, max-age=3600",
+            "Cache-Control": "private, no-store",
             "X-Slice-Count": str(total_slices),
             "Access-Control-Expose-Headers": "X-Slice-Count",
         },
@@ -819,26 +911,21 @@ def generate_meshes(
         )
 
     try:
-        mesh_results = generate_structure_meshes(
-            case_dir=case_dir,
-            smooth_iterations=req.smooth_iterations,
-            pass_band=req.pass_band,
-            target_reduction=req.target_reduction,
-            include_marching_cubes_baseline=req.include_marching_cubes_baseline,
-        )
-        report = compute_structure_analytics(case_dir, mesh_results)
-        try:
-            from app.core.reporting import generate_case_pdf
-
-            generate_case_pdf(case_dir)
-        except Exception as pdf_err:
-            logger.warning("Could not auto-regenerate PDF report after meshing: %s", pdf_err)
-        return report
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Mesh extraction / analytics failed: {exc}",
-        ) from exc
+        with stage_case(case_dir, (*CORRECTED, *SEGMENTED, *ACQUISITION)) as stage:
+            mesh_results = generate_structure_meshes(
+                case_dir=stage,
+                smooth_iterations=req.smooth_iterations,
+                pass_band=req.pass_band,
+                target_reduction=req.target_reduction,
+                include_marching_cubes_baseline=req.include_marching_cubes_baseline,
+            )
+            report = compute_structure_analytics(stage, mesh_results)
+            # PDF downloads are generated on demand for the published report.
+            publish_case(case_dir, stage, ("meshes", REPORT), ("report.pdf",))
+            return report
+    except (OSError, RuntimeError, ValueError) as exc:
+        logger.error("Mesh generation failed (%s).", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="Mesh generation failed.") from exc
 
 
 @router.get("/cases/{case_id}/meshes/{filename}")
@@ -855,7 +942,9 @@ def get_mesh_file(case_id: str, filename: str) -> Response:
             detail=f"Mesh file '{filename}' not found for case '{case_id}'",
         )
 
-    _require_accepted_ingestion(case_id)
+    report = _require_accepted_ingestion(case_id)
+    if f"meshes/{filename}" not in {name for structure in report.structures for name in structure.mesh_files.values()}:
+        raise HTTPException(status_code=404, detail="Mesh asset is not in the current case result.")
     ext = target_file.suffix.lower()
     media_types = {
         ".glb": "model/gltf-binary",
@@ -867,7 +956,7 @@ def get_mesh_file(case_id: str, filename: str) -> Response:
     return Response(
         content=target_file.read_bytes(),
         media_type=media_type,
-        headers={"Cache-Control": "public, max-age=3600"},
+        headers={"Cache-Control": "private, no-store"},
     )
 
 
@@ -892,12 +981,15 @@ def export_case_bundle(case_id: str) -> Response:
         if lmeta.is_file():
             zf.write(lmeta, arcname=f"{case_id}/labels_meta.json")
 
-        # 3. Meshes
-        meshes_dir = case_dir / "meshes"
-        if meshes_dir.is_dir():
-            for m_file in meshes_dir.iterdir():
-                if m_file.is_file() and m_file.suffix.lower() in (".stl", ".obj", ".glb"):
-                    zf.write(m_file, arcname=f"{case_id}/meshes/{m_file.name}")
+        # Include only assets registered in the published report.
+        for asset in sorted({name for structure in report.structures for name in structure.mesh_files.values()}):
+            path = case_dir / asset
+            if (
+                Path(asset).parent == Path("meshes") and path.is_file() and not path.is_symlink()
+                and path.resolve().parent == (case_dir / "meshes").absolute()
+                and path.suffix.lower() in {".stl", ".obj", ".glb"}
+            ):
+                zf.write(path, arcname=f"{case_id}/{asset}")
 
     zip_bytes = buf.getvalue()
     return Response(
@@ -985,7 +1077,7 @@ def get_case_pdf_report(case_id: str) -> Response:
     try:
         from app.core.reporting import generate_case_pdf
 
-        pdf_bytes = generate_case_pdf(case_dir)
+        pdf_bytes = generate_case_pdf(case_dir, save=False)
         return Response(
             content=pdf_bytes,
             media_type="application/pdf",
@@ -999,12 +1091,12 @@ def get_case_pdf_report(case_id: str) -> Response:
     except FileNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(exc),
+            detail="The case report is unavailable.",
         ) from exc
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to generate PDF report: {exc}",
+            detail="Failed to generate the case report.",
         ) from exc
 
 
@@ -1019,19 +1111,34 @@ def get_demo_presets() -> List[Dict[str, Any]]:
 @router.post("/cases/preset/{slug}")
 def load_preset_case(slug: str) -> CaseReport:
     """Load cached CaseReport or generate demo preset end-to-end and cache."""
-    from app.core.presets import load_or_generate_preset
+    from app.core.presets import PRESETS_CATALOG, load_or_generate_preset
 
     try:
-        return load_or_generate_preset(slug, config.WORKSPACE_DIR)
+        case_id = PRESETS_CATALOG[slug]["case_id"]
+        workspace = config.ensure_workspace()
+        lease_dir = workspace / ".preset-locks" / slug
+        lease_dir.mkdir(parents=True, exist_ok=True)
+        with _case_lock(lease_dir, exclusive=True):
+            case_dir = workspace / case_id
+            if case_dir.exists():
+                if not _case_visible(case_dir):
+                    raise HTTPException(status_code=404, detail="A synthetic preset is unavailable.")
+                with _case_lock(case_dir, exclusive=True):
+                    return load_or_generate_preset(slug, workspace)
+            with TemporaryDirectory(dir=workspace, prefix=".preset-") as temporary:
+                output = Path(temporary)
+                report = load_or_generate_preset(slug, output)
+                (output / case_id).rename(case_dir)
+                return report
     except KeyError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(exc),
+            detail="Unknown synthetic preset.",
         ) from exc
-    except Exception as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to load preset '{slug}': {exc}",
+            detail="The synthetic preset could not be loaded.",
         ) from exc
 
 
