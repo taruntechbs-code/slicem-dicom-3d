@@ -188,7 +188,7 @@ def _summarize(
     }
 
 
-def _run_phantom_case(suite_dir: Path, spec: tuple) -> tuple[dict, list[dict]]:
+def _run_phantom_case(suite_dir: Path, spec: tuple, motion_method: str) -> tuple[dict, list[dict]]:
     case_id, name, shuffle, tilt, motion_shift = spec
     case_dir = suite_dir / case_id
     dcm_dir = case_dir / "dicom"
@@ -196,12 +196,16 @@ def _run_phantom_case(suite_dir: Path, spec: tuple) -> tuple[dict, list[dict]]:
     phantom = generate_sphere_phantom(dcm_dir, **PHANTOM_CONFIG, shuffle_filenames=shuffle, gantry_tilt_deg=tilt)
     analyze_dicom_series(dcm_dir, case_dir, case_id, synthetic_phantom=True)
     reference, geometry = correct_volume_geometry(case_dir, isotropic_spacing_mm=1.0)
+    motion_stats = None
     if motion_shift > 0:
+        injected_offsets = []
         perturbed, shifts = inject_slice_motion(
             reference, max_shift_mm=motion_shift, seed=PHANTOM_SEED, calibrated_hu=geometry["calibrated_hu"],
+            injected_offsets_xy_mm=injected_offsets,
         )
-        corrected, _ = correct_slice_motion(
+        corrected, motion_stats = correct_slice_motion(
             perturbed, known_initial_shifts_mm=shifts, calibrated_hu=geometry["calibrated_hu"],
+            injected_offsets_xy_mm=injected_offsets, method=motion_method,
         )
         sitk.WriteImage(corrected, str(case_dir / "volume_corrected.nii.gz"))
 
@@ -212,22 +216,27 @@ def _run_phantom_case(suite_dir: Path, spec: tuple) -> tuple[dict, list[dict]]:
     prediction = sitk.ReadImage(str(case_dir / "labels.nii.gz"))
     definition = phantom["ground_truth"]
     truth = _build_analytical_sphere_image(reference, definition["center_xyz_mm"], definition["radius_mm"])
-    return _score_case(
+    case, rows = _score_case(
         case_id, name, compute_segmentation_metrics(prediction, truth, {1: "phantom_sphere"}),
         requested_engine="phantom_threshold", engine=report.segmentation.model_used,
         device=report.segmentation.device_used, elapsed=elapsed, spacing=list(reference.GetSpacing()),
         resampled=False,
     )
+    if motion_stats is not None:
+        case["motion"] = motion_stats
+    return case, rows
 
 
-def run_phantom_benchmark(output_base_dir: Path | None = None, save_in_workspace: bool = True) -> dict:
+def run_phantom_benchmark(
+    output_base_dir: Path | None = None, save_in_workspace: bool = True, *, motion_method: str = "robust",
+) -> dict:
     """Run all three fixed synthetic fixtures, optionally returning only an in-memory summary."""
     created_at = utc_now()
     results = []
     with TemporaryDirectory(prefix="slicem-phantom-") as scratch:
         for spec in PHANTOM_CASES:
             try:
-                results.append(_run_phantom_case(Path(scratch), spec))
+                results.append(_run_phantom_case(Path(scratch), spec, motion_method))
             except (OSError, RuntimeError, ValueError) as exc:
                 logger.warning("Phantom pipeline failed (%s).", type(exc).__name__)
                 results.append((_failed_case(
@@ -237,7 +246,7 @@ def run_phantom_benchmark(output_base_dir: Path | None = None, save_in_workspace
     provenance = _provenance("wall time for phantom generation, geometry, motion, segmentation, meshing and analytics")
     provenance["phantom"] = {
         **{key: list(value) if isinstance(value, tuple) else value for key, value in PHANTOM_CONFIG.items()},
-        "seed": PHANTOM_SEED, "output_spacing_mm": 1.0,
+        "seed": PHANTOM_SEED, "output_spacing_mm": 1.0, "motion_method": motion_method,
         "cases": [
             {"case_id": case_id, "gantry_tilt_deg": tilt, "motion_shift_mm": shift, "shuffle_filenames": shuffle}
             for case_id, _, shuffle, tilt, shift in PHANTOM_CASES
@@ -324,6 +333,8 @@ def main() -> None:
                         default="phantom_threshold")
     parser.add_argument("--output-dir", type=Path, help="Explicit directory in which to create benchmarks/")
     parser.add_argument("--no-save", action="store_true", help="Use in-memory results unless --output-dir is supplied")
+    parser.add_argument("--motion-method", choices=["robust", "sequential"], default="robust",
+                        help="Use sequential to reproduce the published Phase 2E.1 motion benchmark")
     parser.add_argument("--modality", default="UNKNOWN", help="Verified dataset modality")
     parser.add_argument("--intensity-unit", choices=["generic", "HU"], default="generic",
                         help="Use HU only if the source CT voxels are already verified to be in HU")
@@ -333,7 +344,7 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.mode == "phantom":
-        summary = run_phantom_benchmark(args.output_dir, save_in_workspace=not args.no_save)
+        summary = run_phantom_benchmark(args.output_dir, save_in_workspace=not args.no_save, motion_method=args.motion_method)
     else:
         if args.dataset_dir is None:
             parser.error("dataset mode requires --dataset-dir")

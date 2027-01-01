@@ -134,24 +134,33 @@ def load_or_generate_preset(slug: str, workspace_dir: Path) -> CaseReport:
     )
 
     # Stop 2: Verify Geometry
-    analyze_dicom_series(dcm_dir, case_dir, case_id, synthetic_phantom=True)
+    report = analyze_dicom_series(dcm_dir, case_dir, case_id, synthetic_phantom=True)
 
     # Stop 3: Correct Geometry & Optional Motion
     iso_img, geom_dict = correct_volume_geometry(case_dir, isotropic_spacing_mm=1.0)
+    report.geometry.isotropic_spacing_mm = 1.0
 
     if spec["motion_shift_mm"] > 0.0:
+        injected_offsets = []
         perturbed_img, true_shifts = inject_slice_motion(
             iso_img,
             max_shift_mm=spec["motion_shift_mm"],
             seed=42,
             calibrated_hu=geom_dict["calibrated_hu"],
+            injected_offsets_xy_mm=injected_offsets,
         )
         corrected_img, motion_stats = correct_slice_motion(
             perturbed_img,
             known_initial_shifts_mm=true_shifts,
             calibrated_hu=geom_dict["calibrated_hu"],
+            injected_offsets_xy_mm=injected_offsets,
         )
+        report.motion = type(report.motion).model_validate(motion_stats)
         sitk.WriteImage(corrected_img, str(case_dir / "volume_corrected.nii.gz"))
+    else:
+        sitk.WriteImage(iso_img, str(case_dir / "volume_corrected.nii.gz"))
+        report.motion.status = "PASS"
+    (case_dir / "report.json").write_text(report.model_dump_json(indent=2), encoding="utf-8")
 
     # Stop 4: Segment
     run_segmentation(case_dir, engine="phantom_threshold")

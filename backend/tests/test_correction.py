@@ -131,6 +131,7 @@ def test_motion_recovery_5mm(tmp_path: Path):
         known_initial_shifts_mm=known_shifts,
         case_dir=case_dir,
         calibrated_hu=True,
+        method="sequential",
     )
 
     # Verification: residual must be < 1.0 mm and not flagged

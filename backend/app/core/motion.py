@@ -1,19 +1,10 @@
-"""Slice-to-volume motion correction engine (Phase 2).
-
-Responsibilities:
-- Inject deterministic slice-by-slice motion artifacts for validation and testing.
-- Perform 2D-to-2D slice-by-slice rigid registration along the acquisition Z axis using SimpleITK.
-- Align consecutive slices using Mattes Mutual Information and TranslationTransform.
-- Guard against air/background slices to avoid registration drift.
-- Quantify initial shift errors, recovered offsets, and residual displacement (mm).
-- Flag cases where residual shift exceeds 1 voxel spacing.
-- Persist corrected 3D volume as volume_corrected.nii.gz.
-"""
+"""In-plane slice motion correction and deterministic synthetic validation."""
 
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+from scipy.ndimage import gaussian_filter1d
 import SimpleITK as sitk
 
 from app.core.geometry import intensity_background
@@ -38,6 +29,7 @@ def inject_slice_motion(
     seed: int = 42,
     *,
     calibrated_hu: bool = False,
+    injected_offsets_xy_mm: list[tuple[float, float]] | None = None,
 ) -> Tuple[sitk.Image, List[float]]:
     """Inject deterministic in-plane translations into interior non-empty slices.
 
@@ -95,9 +87,13 @@ def inject_slice_motion(
                 default_bg,
             )
             shift_magnitudes_mm.append(round(mag, 4))
+            if injected_offsets_xy_mm is not None:
+                injected_offsets_xy_mm.append((float(dx), float(dy)))
             shifted_slices.append(shifted_slice)
         else:
             shift_magnitudes_mm.append(0.0)
+            if injected_offsets_xy_mm is not None:
+                injected_offsets_xy_mm.append((0., 0.))
             shifted_slices.append(slice_2d)
 
     perturbed_img = sitk.JoinSeries(shifted_slices)
@@ -110,7 +106,7 @@ def _has_slice_content(values: np.ndarray, calibrated_hu: bool) -> bool:
     return float(np.std(values)) > 15.0 and (not calibrated_hu or float(np.max(values)) > -500.0)
 
 
-def correct_slice_motion(
+def _correct_sequential(
     img: sitk.Image,
     known_initial_shifts_mm: Optional[List[float]] = None,
     case_dir: Optional[Path] = None,
@@ -268,6 +264,139 @@ def correct_slice_motion(
     return corrected_img, metrics
 
 
+def _centers_in_plane(volume, spacing_xy, background):
+    """Measure weighted centroids of fully contained signals."""
+    centers = np.full((len(volume), 2), np.nan)
+    for index, plane in enumerate(volume):
+        low, high = np.percentile(plane, 10), np.max(plane)
+        if high <= low or not np.isfinite(high - low):
+            continue
+        mask = plane > low + 0.2 * (high - low)
+        if np.count_nonzero(mask) < 9 or any(
+            np.any(edge) for edge in (mask[0], mask[-1], mask[:, 0], mask[:, -1])
+        ):
+            continue
+        # Continuous weights retain subpixel shifts better than binary centers.
+        weights = np.maximum(plane.astype(np.float64) - max(background, low), 0)
+        y_weights, x_weights = weights.sum(axis=1), weights.sum(axis=0)
+        mass = x_weights.sum()
+        if mass > 0:
+            centers[index] = [
+                np.dot(np.arange(len(x_weights)), x_weights) * spacing_xy[0] / mass,
+                np.dot(np.arange(len(y_weights)), y_weights) * spacing_xy[1] / mass,
+            ]
+    return centers
+
+
+def _robust_trend(observed, spacing_z):
+    """Estimate low-frequency anatomical drift without a running reference."""
+    sigma = max(1.5, 6.0 / spacing_z)
+    trend = gaussian_filter1d(observed, sigma, axis=0, mode="nearest")
+    for _ in range(3):
+        lengths = np.linalg.norm(observed - trend, axis=1)
+        cutoff = max(0.5, 1.5 * float(np.median(lengths)))
+        weights = np.minimum(1.0, cutoff / np.maximum(lengths, 1e-6))[:, None]
+        trend = (
+            gaussian_filter1d(observed * weights, sigma, axis=0, mode="nearest")
+            / gaussian_filter1d(weights, sigma, axis=0, mode="nearest")
+        )
+    return trend
+
+
+def correct_slice_motion(
+    img: sitk.Image,
+    known_initial_shifts_mm: Optional[List[float]] = None,
+    case_dir: Optional[Path] = None,
+    max_expected_shift: float = 8.0,
+    *,
+    calibrated_hu: bool = False,
+    injected_offsets_xy_mm: list[tuple[float, float]] | None = None,
+    method: str = "robust",
+) -> Tuple[sitk.Image, Dict[str, Any]]:
+    """Correct impulsive in-plane drift, preserving the patient lattice.
+
+    Synthetic truth affects reported residuals only. Real-data residuals are
+    deviations from a fitted trajectory rather than independent ground truth.
+    """
+    if method == "sequential":
+        corrected, metrics = _correct_sequential(
+            img, known_initial_shifts_mm, case_dir, max_expected_shift, calibrated_hu=calibrated_hu,
+        )
+        metrics.update(method="sequential", residual_metric="legacy_estimate")
+        return corrected, metrics
+    if method != "robust":
+        raise ValueError("Unknown slice motion correction method.")
+    if img.GetDimension() != 3 or img.GetNumberOfComponentsPerPixel() != 1:
+        raise ValueError("Motion correction requires a scalar 3D image.")
+
+    volume = sitk.GetArrayViewFromImage(img)
+    truth = None
+    if injected_offsets_xy_mm is not None:
+        truth = np.asarray(injected_offsets_xy_mm, dtype=float)
+        if truth.shape != (len(volume), 2) or not np.isfinite(truth).all():
+            raise ValueError("Synthetic translation truth must supply a finite XY vector per slice.")
+    if known_initial_shifts_mm is not None:
+        magnitudes = np.asarray(known_initial_shifts_mm, dtype=float)
+        if magnitudes.shape != (len(volume),) or not np.isfinite(magnitudes).all() or np.any(magnitudes < 0):
+            raise ValueError("Synthetic shift magnitudes must supply one finite nonnegative value per slice.")
+    sx, sy, sz = img.GetSpacing()
+    floor = intensity_background(volume, calibrated_hu)
+    centers = _centers_in_plane(volume, (sx, sy), floor)
+    offsets = np.zeros_like(centers)
+    deviation = np.zeros_like(centers)
+    usable = np.flatnonzero(np.isfinite(centers).all(axis=1))
+    measured = np.zeros(len(volume), dtype=bool)
+    for indices in np.split(usable, np.flatnonzero(np.diff(usable) > 1) + 1):
+        if len(indices) < 6:
+            continue
+        observed = centers[indices]
+        residual = observed - _robust_trend(observed, sz)
+        deviation[indices] = residual
+        measured[indices] = True
+        magnitudes = np.linalg.norm(residual, axis=1)
+        if np.median(magnitudes) <= 0.35 * min(sx, sy):
+            continue
+        valid = (magnitudes >= 0.35 * min(sx, sy)) & (magnitudes <= max_expected_shift)
+        offsets[indices[valid]] = residual[valid]
+
+    output = []
+    for index, shift in enumerate(offsets):
+        plane = _in_plane_slice(volume, index, (sx, sy))
+        if np.any(shift):
+            transform = sitk.TranslationTransform(2, shift.tolist())
+            plane = sitk.Resample(plane, plane, transform, sitk.sitkLinear, floor)
+        output.append(plane)
+    corrected = sitk.JoinSeries(output)
+    corrected.CopyInformation(img)
+    if case_dir is not None:
+        case_dir.mkdir(parents=True, exist_ok=True)
+        sitk.WriteImage(corrected, str(case_dir / "volume_corrected.nii.gz"))
+
+    initial = np.linalg.norm(deviation, axis=1)
+    residual = np.linalg.norm(deviation - offsets, axis=1)
+    residual_metric = "trajectory_estimate"
+    if truth is not None:
+        initial = np.linalg.norm(truth, axis=1)
+        residual = np.linalg.norm(truth - offsets, axis=1)
+        residual_metric = "synthetic_vector_error"
+    elif known_initial_shifts_mm is not None:
+        initial = magnitudes
+        residual = np.abs(initial - np.linalg.norm(offsets, axis=1))
+        residual_metric = "synthetic_magnitude_difference"
+    has_measurement = residual_metric != "trajectory_estimate" or bool(np.any(measured))
+    maximum = float(residual.max()) if has_measurement else None
+    flagged = maximum is None or maximum > min(sx, sy)
+    return corrected, {
+        "applied": bool(np.any(offsets)),
+        "method": method, "residual_metric": residual_metric,
+        "per_slice_initial_shift_mm": initial.round(4).tolist() if has_measurement else [],
+        "per_slice_residual_shift_mm": residual.round(4).tolist() if has_measurement else [],
+        "max_residual_shift_mm": round(maximum, 4) if maximum is not None else None,
+        "flagged": flagged, "status": "WARN" if flagged else "PASS",
+        "evaluated_slices": int(measured.sum()),
+    }
+
+
 class MotionCorrector:
     """Wrapper class for motion artifact estimation and correction."""
 
@@ -278,14 +407,7 @@ class MotionCorrector:
         """Run motion correction pipeline."""
         if isinstance(volume, sitk.Image):
             _, metrics = correct_slice_motion(volume)
-            return MotionReport(
-                status=metrics["status"],
-                applied=True,
-                per_slice_initial_shift_mm=metrics["per_slice_initial_shift_mm"],
-                per_slice_residual_shift_mm=metrics["per_slice_residual_shift_mm"],
-                max_residual_shift_mm=metrics["max_residual_shift_mm"],
-                flagged=metrics["flagged"],
-            )
+            return MotionReport.model_validate(metrics)
 
         return MotionReport(
             status="PENDING",

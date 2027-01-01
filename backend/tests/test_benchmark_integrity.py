@@ -97,8 +97,8 @@ def test_cpu_phantom_is_repeatable_without_any_accelerator_probes(tmp_path, monk
     forbid_accelerator_telemetry(monkeypatch)
     workspace = tmp_path / "workspace"
     monkeypatch.setattr(config, "WORKSPACE_DIR", workspace)
-    first = run_phantom_benchmark(save_in_workspace=False)
-    second = run_phantom_benchmark(tmp_path / "explicit-run", save_in_workspace=False)
+    first = run_phantom_benchmark(save_in_workspace=False, motion_method="sequential")
+    second = run_phantom_benchmark(tmp_path / "explicit-run", save_in_workspace=False, motion_method="sequential")
     assert not workspace.exists()
     assert (tmp_path / "explicit-run" / "benchmarks" / second["run_id"] / "results.csv").is_file()
     assert first["run_id"] != second["run_id"]

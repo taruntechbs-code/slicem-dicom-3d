@@ -73,6 +73,9 @@ class MotionReport(BaseModel):
 
     status: StageStatus = Field(..., description="Stage status for motion correction")
     applied: bool = Field(..., description="Whether motion correction registration was executed")
+    method: Optional[str] = None
+    residual_metric: Optional[str] = None
+    evaluated_slices: Optional[int] = Field(default=None, ge=0)
     per_slice_initial_shift_mm: List[float] = Field(
         default_factory=list,
         description="Initial estimated translation shift magnitude per slice",
@@ -87,7 +90,7 @@ class MotionReport(BaseModel):
     )
     flagged: bool = Field(
         ...,
-        description="True if motion exceeded clinical tolerance thresholds",
+        description="True if the residual exceeded the engineering tolerance or could not be evaluated",
     )
 
 

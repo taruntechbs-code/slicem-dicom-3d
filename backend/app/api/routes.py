@@ -345,6 +345,7 @@ def _correct_case(case_dir: Path, case_report: CaseReport, req: CorrectionReques
 
     # 2. Optional simulated motion injection (for demonstration/testing)
     known_shifts: Optional[List[float]] = None
+    injected_offsets: list[tuple[float, float]] = []
     target_img = iso_img
 
     if req.simulate_motion_mm > 0.0:
@@ -352,6 +353,7 @@ def _correct_case(case_dir: Path, case_report: CaseReport, req: CorrectionReques
             img=iso_img,
             max_shift_mm=req.simulate_motion_mm,
             calibrated_hu=geom_corr_meta["calibrated_hu"],
+            injected_offsets_xy_mm=injected_offsets,
         )
 
     # 3. Slice-by-slice Motion Registration
@@ -361,6 +363,7 @@ def _correct_case(case_dir: Path, case_report: CaseReport, req: CorrectionReques
             known_initial_shifts_mm=known_shifts,
             case_dir=case_dir,
             calibrated_hu=geom_corr_meta["calibrated_hu"],
+            injected_offsets_xy_mm=injected_offsets or None,
         )
     else:
         # If motion correction is disabled, save isotropic image directly as volume_corrected
@@ -370,22 +373,18 @@ def _correct_case(case_dir: Path, case_report: CaseReport, req: CorrectionReques
         motion_metrics = {
             "applied": False,
             "per_slice_initial_shift_mm": known_shifts or [0.0] * num_slices,
-            "per_slice_residual_shift_mm": [0.0] * num_slices,
-            "max_residual_shift_mm": 0.0,
-            "flagged": False,
-            "status": "PASS",
+            "per_slice_residual_shift_mm": known_shifts or [],
+            "max_residual_shift_mm": max(known_shifts) if known_shifts else None,
+            "residual_metric": "synthetic_vector_error" if known_shifts else None,
+            "flagged": bool(known_shifts and max(known_shifts) > min(target_img.GetSpacing()[:2])),
+            "status": "WARN" if known_shifts and max(known_shifts) > min(target_img.GetSpacing()[:2]) else "PASS",
         }
 
     elapsed_sec = round(time.perf_counter() - time_start, 3)
 
     # 4. Update CaseReport
     case_report.geometry.isotropic_spacing_mm = req.isotropic_spacing_mm
-    case_report.motion.applied = motion_metrics["applied"]
-    case_report.motion.per_slice_initial_shift_mm = motion_metrics["per_slice_initial_shift_mm"]
-    case_report.motion.per_slice_residual_shift_mm = motion_metrics["per_slice_residual_shift_mm"]
-    case_report.motion.max_residual_shift_mm = motion_metrics["max_residual_shift_mm"]
-    case_report.motion.flagged = motion_metrics["flagged"]
-    case_report.motion.status = motion_metrics["status"]
+    case_report.motion = type(case_report.motion).model_validate(motion_metrics)
     case_report.stage_timings_sec["correct"] = elapsed_sec
 
     # Update overall status
