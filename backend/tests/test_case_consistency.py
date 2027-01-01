@@ -27,9 +27,14 @@ def test_public_demo_accepts_synthetic_cases_only(tmp_path, monkeypatch):
     assert client.get("/api/capabilities").json()["accepts_dicom_uploads"] is False
     assert [row["case_id"] for row in client.get("/api/cases").json()] == ["PHANTOM-CASE"]
     assert client.get("/api/cases/PRIVATE-CASE").status_code == 404
+    assert client.get("/api/cases/PRIVATE-CASE/report?download=true").status_code == 404
     assert client.get("/api/cases/PRIVATE-CASE/export/bundle").status_code == 404
     assert client.post("/api/cases/upload", files={"files": ("synthetic.dcm", b"fixture")}).status_code == 403
     assert client.get("/api/cases/PHANTOM-CASE").headers["cache-control"] == "private, no-store"
+    report = client.get("/api/cases/PHANTOM-CASE/report?download=true")
+    assert report.headers["content-disposition"] == 'attachment; filename="PHANTOM-CASE_report.json"'
+    assert report.headers["cache-control"] == "private, no-store"
+    assert report.json()["case_id"] == synthetic.name
     assert (private / "report.json").read_bytes() == original
 
 

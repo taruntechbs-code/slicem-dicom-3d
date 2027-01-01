@@ -15,6 +15,7 @@ interface LandingFrontageProps {
   onExploreBenchmarks: () => void;
   onLoadPreset: (slug: string) => Promise<void>;
   loadingPresetSlug: string | null;
+  acceptsUploads: boolean;
   isBackendConnected: boolean | null;
   backendVersion?: string;
 }
@@ -546,6 +547,7 @@ export const LandingFrontage: React.FC<LandingFrontageProps> = ({
   onExploreBenchmarks,
   onLoadPreset,
   loadingPresetSlug,
+  acceptsUploads,
 }) => {
   const carouselRef = useRef<HTMLDivElement>(null);
   const [activeHighlightIndex, setActiveHighlightIndex] = useState<number>(0);
@@ -556,6 +558,23 @@ export const LandingFrontage: React.FC<LandingFrontageProps> = ({
   const specsReveal = useScrollReveal();
   const pipelineReveal = useScrollReveal();
   const presetsReveal = useScrollReveal();
+
+  const presetControl = (slug: string, label: string) => {
+    const load = () => { if (!loadingPresetSlug) void onLoadPreset(slug); };
+    return {
+      role: 'button',
+      tabIndex: 0,
+      'aria-label': label,
+      'aria-disabled': loadingPresetSlug !== null,
+      onClick: load,
+      onKeyDown: (event: React.KeyboardEvent<HTMLDivElement>) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          if (!event.repeat) load();
+        }
+      },
+    };
+  };
 
   const handleCarouselScroll = () => {
     const container = carouselRef.current;
@@ -616,8 +635,8 @@ export const LandingFrontage: React.FC<LandingFrontageProps> = ({
       num: '03',
       name: 'Correct',
       headline: 'Anisotropic volumes, aligned.',
-      leadIn: 'Middle-anchor deskew & SVR.',
-      desc: 'Eliminates gantry inclination and registers inter-slice motion to a 1.00 mm³ isotropic grid.',
+      leadIn: 'Middle-anchor deskew & motion correction.',
+      desc: 'Corrects gantry inclination and estimates in-plane motion on an isotropic grid.',
       metric: '1.00 mm³ Isotropic Grid',
     },
     {
@@ -1149,7 +1168,7 @@ export const LandingFrontage: React.FC<LandingFrontageProps> = ({
                     </div>
                   </div>
                   <span className="text-xs font-mono text-[#86868B] block">
-                    Middle-Anchor Coordinate Deskew &amp; 2D-3D SVR Motion Compensation
+                    Middle-Anchor Deskew &amp; In-Plane Motion Correction
                   </span>
                 </div>
               )}
@@ -1227,7 +1246,7 @@ export const LandingFrontage: React.FC<LandingFrontageProps> = ({
         <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
           {/* Preset 1: Clean Sphere Phantom */}
           <div
-            onClick={() => onLoadPreset('clean-sphere')}
+            {...presetControl('clean-sphere', 'Run Clean Sphere Phantom')}
             className="group relative rounded-[28px] bg-[#121214] border border-white/[0.08] hover:border-white/[0.18] p-6 sm:p-7 transition-all duration-300 hover:-translate-y-1 cursor-pointer flex flex-col justify-between overflow-hidden shadow-[0_4px_24px_rgba(0,0,0,0.4)] hover:shadow-[0_12px_36px_rgba(0,0,0,0.6)] space-y-6 before:absolute before:inset-x-0 before:top-0 before:h-px before:bg-gradient-to-r before:from-transparent before:via-white/15 before:to-transparent"
           >
             <div>
@@ -1287,7 +1306,7 @@ export const LandingFrontage: React.FC<LandingFrontageProps> = ({
 
                   {/* Telemetry baseline watermark */}
                   <text x="120" y="113" textAnchor="middle" fill="#30D158" fillOpacity="0.65" fontSize="7.5" fontFamily="monospace" letterSpacing="0.08em">
-                    ΔV = 0.00% · ISOTROPIC 1.0mm
+                    CT BASELINE · ISOTROPIC 1.0mm
                   </text>
                 </svg>
               </div>
@@ -1304,7 +1323,7 @@ export const LandingFrontage: React.FC<LandingFrontageProps> = ({
               </h3>
               <p className="text-xs sm:text-sm leading-relaxed text-[#86868B]">
                 <span className="text-[#F5F5F7] font-medium">Monotonic DICOM baseline. </span>
-                Equidistant slices and calibrated HU density validating zero volume delta.
+                Equidistant slices and calibrated HU for volume comparison.
               </p>
             </div>
 
@@ -1326,7 +1345,7 @@ export const LandingFrontage: React.FC<LandingFrontageProps> = ({
 
           {/* Preset 2: 12° Gantry Tilt */}
           <div
-            onClick={() => onLoadPreset('tilted-12deg')}
+            {...presetControl('tilted-12deg', 'Run 12° Gantry Tilt')}
             className="group relative rounded-[28px] bg-[#121214] border border-white/[0.08] hover:border-white/[0.18] p-6 sm:p-7 transition-all duration-300 hover:-translate-y-1 cursor-pointer flex flex-col justify-between overflow-hidden shadow-[0_4px_24px_rgba(0,0,0,0.4)] hover:shadow-[0_12px_36px_rgba(0,0,0,0.6)] space-y-6 before:absolute before:inset-x-0 before:top-0 before:h-px before:bg-gradient-to-r before:from-transparent before:via-white/15 before:to-transparent"
           >
             <div>
@@ -1390,7 +1409,7 @@ export const LandingFrontage: React.FC<LandingFrontageProps> = ({
               </h3>
               <p className="text-xs sm:text-sm leading-relaxed text-[#86868B]">
                 <span className="text-[#F5F5F7] font-medium">Detector inclination test. </span>
-                Verifies shear deskew transformation and zero canvas-edge anatomy clipping.
+                Exercises the deskew transform and patient-space resampling.
               </p>
             </div>
 
@@ -1412,7 +1431,7 @@ export const LandingFrontage: React.FC<LandingFrontageProps> = ({
 
           {/* Preset 3: 5 mm Patient Motion */}
           <div
-            onClick={() => onLoadPreset('motion-5mm')}
+            {...presetControl('motion-5mm', 'Run 5 mm Patient Motion')}
             className="group relative rounded-[28px] bg-[#121214] border border-white/[0.08] hover:border-white/[0.18] p-6 sm:p-7 transition-all duration-300 hover:-translate-y-1 cursor-pointer flex flex-col justify-between overflow-hidden shadow-[0_4px_24px_rgba(0,0,0,0.4)] hover:shadow-[0_12px_36px_rgba(0,0,0,0.6)] space-y-6 before:absolute before:inset-x-0 before:top-0 before:h-px before:bg-gradient-to-r before:from-transparent before:via-white/15 before:to-transparent"
           >
             <div>
@@ -1463,7 +1482,7 @@ export const LandingFrontage: React.FC<LandingFrontageProps> = ({
 
                   {/* Telemetry watermark */}
                   <text x="120" y="113" textAnchor="middle" fill="#0A84FF" fillOpacity="0.65" fontSize="7.5" fontFamily="monospace" letterSpacing="0.08em">
-                    2D–3D SVR · 5.00mm CORRECTION
+                    MOTION TEST · 5.00mm INJECTED
                   </text>
                 </svg>
               </div>
@@ -1471,7 +1490,7 @@ export const LandingFrontage: React.FC<LandingFrontageProps> = ({
               {/* Eyebrow badge */}
               <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#0A84FF]/10 border border-[#0A84FF]/20 text-[11px] font-mono tabular-nums text-[#0A84FF] mb-3">
                 <span className="w-1.5 h-1.5 rounded-full bg-[#0A84FF]" />
-                <span>SVR · 5.00 mm Shift</span>
+                <span>Motion · 5.00 mm Shift</span>
               </div>
 
               {/* Title & Description */}
@@ -1480,7 +1499,7 @@ export const LandingFrontage: React.FC<LandingFrontageProps> = ({
               </h3>
               <p className="text-xs sm:text-sm leading-relaxed text-[#86868B]">
                 <span className="text-[#F5F5F7] font-medium">Inter-slice displacement. </span>
-                Evaluates slice-to-volume registration recovery against intentional motion artifacts.
+                Evaluates in-plane correction against injected motion.
               </p>
             </div>
 
@@ -1505,17 +1524,17 @@ export const LandingFrontage: React.FC<LandingFrontageProps> = ({
         <div className="mt-14 sm:mt-16 pt-8 border-t border-white/[0.06] flex flex-col sm:flex-row items-center justify-between gap-4 max-w-3xl mx-auto px-4">
           <div className="text-center sm:text-left space-y-0.5">
             <div className="text-sm font-medium text-[#F5F5F7]">
-              Have your own CT or MRI series?
+              {acceptsUploads ? 'Have your own CT or MRI series?' : 'Explore a synthetic CT study'}
             </div>
             <div className="text-xs text-[#86868B]">
-              Drop raw DICOM files or zip archive for instant multi-slice reconstruction.
+              {acceptsUploads ? 'Drop DICOM files or a ZIP archive in the workspace.' : 'Choose a demo or generate a phantom in the workspace.'}
             </div>
           </div>
           <button
             onClick={onLaunchWorkspace}
             className="group bg-[#0071E3] hover:bg-[#0077ED] active:scale-[0.98] text-white text-xs sm:text-sm font-medium px-5 py-2.5 rounded-full transition-all duration-200 shadow-[0_2px_12px_rgba(0,113,227,0.25)] hover:shadow-[0_4px_16px_rgba(0,113,227,0.4)] inline-flex items-center gap-2 shrink-0"
           >
-            <span>Upload Custom DICOM</span>
+            <span>{acceptsUploads ? 'Upload Custom DICOM' : 'Open Workspace'}</span>
             <ChevronRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform" />
           </button>
         </div>

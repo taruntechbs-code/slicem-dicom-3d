@@ -223,9 +223,9 @@ export const InspectStep: React.FC<InspectStepProps> = ({
     return matchesSearch && matchesGroup;
   });
 
-  const visibleIdsList = Object.entries(visibleStructures)
-    .filter(([_, vis]) => vis)
-    .map(([id]) => Number(id));
+  const visibleIdsList = structures
+    .filter((structure) => visibleStructures[structure.id] !== false)
+    .map((structure) => structure.id);
 
   const selectedStructure = structures.find((s) => s.id === selectedStructureId) || structures[0] || null;
   const hasMeshes = structures.some((s) => s.mesh_files && s.mesh_files.glb);

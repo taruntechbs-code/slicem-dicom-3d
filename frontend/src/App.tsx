@@ -80,12 +80,6 @@ export const App: React.FC = () => {
     : activeCase.motion.status === 'PENDING' ? 3 : 4;
   const currentStep = Math.min(selectedStep, maxStep);
 
-  useEffect(() => {
-    if (isBackendConnected) {
-      api.getCapabilities().then((value) => setAcceptsUploads(value.accepts_dicom_uploads)).catch(() => {});
-    }
-  }, [isBackendConnected]);
-
   const updateCase = useCallback((updated: CaseReport) => {
     setActiveCase((current) => current.case_id === updated.case_id ? updated : current);
     setCases((current) => current.map((entry) => entry.case_id === updated.case_id ? updated : entry));
@@ -93,13 +87,10 @@ export const App: React.FC = () => {
 
   // Poll backend health
   const checkHealth = useCallback(async () => {
-    try {
-      const data = await api.getHealth();
-      setBackendHealth(data);
-      setIsBackendConnected(true);
-    } catch {
-      setIsBackendConnected(false);
-    }
+    const [health, capabilities] = await Promise.allSettled([api.getHealth(), api.getCapabilities()]);
+    setIsBackendConnected(health.status === 'fulfilled');
+    if (health.status === 'fulfilled') setBackendHealth(health.value);
+    setAcceptsUploads(capabilities.status === 'fulfilled' ? capabilities.value.accepts_dicom_uploads : null);
   }, []);
 
   // Fetch cases from workspace
@@ -255,6 +246,7 @@ export const App: React.FC = () => {
             onExploreBenchmarks={() => setAppMode('benchmarks')}
             onLoadPreset={handleLoadPresetFromFrontage}
             loadingPresetSlug={frontageLoadingPreset}
+            acceptsUploads={acceptsUploads === true}
             isBackendConnected={isBackendConnected}
             backendVersion={backendHealth?.version}
           />
@@ -280,7 +272,7 @@ export const App: React.FC = () => {
                     {[
                       { step: 1, name: 'Load & Ingest', status: ingestionFailed ? 'failed' : currentStep > 1 ? 'done' : currentStep === 1 ? 'active' : 'idle' },
                       { step: 2, name: 'Geometry Verify', status: currentStep > 2 ? 'done' : currentStep === 2 ? 'active' : 'idle' },
-                      { step: 3, name: 'Motion SVR', status: currentStep > 3 ? 'done' : currentStep === 3 ? 'active' : 'idle' },
+                      { step: 3, name: 'Motion Correction', status: currentStep > 3 ? 'done' : currentStep === 3 ? 'active' : 'idle' },
                       { step: 4, name: 'AI Segmentation', status: currentStep > 4 ? 'done' : currentStep === 4 ? 'active' : 'idle' },
                       { step: 5, name: 'Mesh Inspection', status: currentStep === 5 ? (activeCase.structures.some((st) => st.mesh_files?.glb) ? 'done' : 'active') : 'idle' },
                     ].map((st) => (
@@ -554,7 +546,7 @@ const LoadStepView: React.FC<LoadStepViewProps> = ({
   };
 
   const handleFileUpload = async (files: FileList | null) => {
-    if (acceptsUploads === false || isUploading || !files || files.length === 0) return;
+    if (acceptsUploads !== true || isUploading || !files || files.length === 0) return;
     setIsUploading(true);
     setDiagnosticError(null);
     setRetryCountdown(null);
@@ -663,14 +655,23 @@ const LoadStepView: React.FC<LoadStepViewProps> = ({
           type="file"
           ref={fileInputRef}
           multiple
+          disabled={acceptsUploads !== true || isUploading}
           accept=".dcm,.zip,application/zip"
           className="hidden"
           onChange={(e) => handleFileUpload(e.target.files)}
         />
 
         <div
-          onClick={() => { if (acceptsUploads !== false && !isUploading) fileInputRef.current?.click(); }}
-          aria-disabled={acceptsUploads === false || isUploading}
+          role="button"
+          tabIndex={acceptsUploads === true && !isUploading ? 0 : -1}
+          onClick={() => fileInputRef.current?.click()}
+          onKeyDown={(event) => {
+            if ((event.key === 'Enter' || event.key === ' ') && !event.repeat) {
+              event.preventDefault();
+              fileInputRef.current?.click();
+            }
+          }}
+          aria-disabled={acceptsUploads !== true || isUploading}
           onDragOver={(e) => e.preventDefault()}
           onDrop={(e) => {
             e.preventDefault();
@@ -688,10 +689,11 @@ const LoadStepView: React.FC<LoadStepViewProps> = ({
           <div>
             <span className="text-sm font-medium text-[#F5F5F7] block">
               {acceptsUploads === false ? 'Public workspace uses synthetic cases'
-                : isUploading ? `Ingesting DICOM series (${elapsedSec}s)...` : 'Drop DICOM series (.dcm, .zip) or browse'}
+                : isUploading ? `Ingesting DICOM series (${elapsedSec}s)...`
+                : acceptsUploads === null ? 'Checking DICOM upload availability' : 'Drop DICOM series (.dcm, .zip) or browse'}
             </span>
             <span className="text-xs text-[#86868B] mt-1 block">
-              {acceptsUploads === false ? 'Choose a demo or generate a phantom' : 'Use de-identified studies with physical patient coordinates'}
+              {acceptsUploads === true ? 'Use de-identified studies with physical patient coordinates' : 'Choose a demo or generate a phantom'}
             </span>
           </div>
         </div>
@@ -974,7 +976,8 @@ const CorrectStepView: React.FC<CorrectStepViewProps> = ({
     Math.abs(g.gantry_tilt_deg) > 0.5 ? 'sagittal' : 'axial'
   );
 
-  const isCorrected = g.isotropic_spacing_mm !== null;
+  const isCorrected = m.status !== 'PENDING' && g.isotropic_spacing_mm != null;
+  const [correctionRevision, setCorrectionRevision] = useState<number>(() => Date.now());
 
   const [rawSliceCount, setRawSliceCount] = useState<number>(() => {
     if (axis === 'axial') return scan.slice_count || 60;
@@ -1020,7 +1023,7 @@ const CorrectStepView: React.FC<CorrectStepViewProps> = ({
 
       if (isCorrected) {
         try {
-          const cCount = await api.fetchSliceCount(activeCase.case_id, 'corrected', axis);
+          const cCount = await api.fetchSliceCount(activeCase.case_id, 'corrected', axis, correctionRevision);
           if (isMounted && cCount > 0) setCorrSliceCount(cCount);
         } catch { }
       }
@@ -1030,7 +1033,7 @@ const CorrectStepView: React.FC<CorrectStepViewProps> = ({
     return () => {
       isMounted = false;
     };
-  }, [axis, activeCase.case_id, isCorrected, scan.slice_count, scan.rows, scan.cols]);
+  }, [axis, activeCase.case_id, isCorrected, correctionRevision, scan.slice_count, scan.rows, scan.cols]);
 
   useEffect(() => {
     setRawImageError(false);
@@ -1046,6 +1049,8 @@ const CorrectStepView: React.FC<CorrectStepViewProps> = ({
         apply_motion_correction: applyMotionCorrection,
         simulate_motion_mm: simulateMotionMm,
       });
+      setCorrectionRevision((revision) => revision + 1);
+      setCorrectedImageError(false);
       onCaseUpdated(updatedCase);
     } catch (err: unknown) {
       setErrorMessage(err instanceof Error ? err.message : 'Correction execution failed');
@@ -1059,7 +1064,9 @@ const CorrectStepView: React.FC<CorrectStepViewProps> = ({
   const corrIdx = Math.max(0, Math.min(corrSliceCount - 1, Math.round(t * (corrSliceCount - 1))));
 
   const rawUrl = api.getOrthogonalSliceUrl(activeCase.case_id, 'raw', axis, rawIdx);
-  const correctedUrl = isCorrected ? api.getOrthogonalSliceUrl(activeCase.case_id, 'corrected', axis, corrIdx) : '';
+  const correctedUrl = isCorrected
+    ? api.getOrthogonalSliceUrl(activeCase.case_id, 'corrected', axis, corrIdx, correctionRevision)
+    : '';
 
   // SVG Bar Chart Data
   const initialShifts = m.per_slice_initial_shift_mm || [];
@@ -1087,7 +1094,7 @@ const CorrectStepView: React.FC<CorrectStepViewProps> = ({
             Geometric Correction
           </h2>
           <p className="text-xs text-[#86868B] mt-0.5">
-            Gantry tilt deskewing, isotropic resampling, and slice-to-slice motion SVR
+            Gantry tilt deskewing, isotropic resampling, and in-plane motion correction
           </p>
         </div>
         <StatusBadge status={m.status} size="sm" />
@@ -1120,7 +1127,7 @@ const CorrectStepView: React.FC<CorrectStepViewProps> = ({
               disabled={isRunning}
               className="rounded bg-[#141416] border-white/[0.12] text-[#0A84FF]"
             />
-            <span>Motion SVR</span>
+            <span>Motion Correction</span>
           </label>
 
           {/* Simulate Shift */}
@@ -1231,19 +1238,15 @@ const CorrectStepView: React.FC<CorrectStepViewProps> = ({
             )}
           </div>
           <div className="aspect-square bg-black rounded-2xl overflow-hidden border border-white/[0.08] flex items-center justify-center">
-            {g.isotropic_spacing_mm == null || !correctedUrl ? (
+            {!isCorrected ? (
               <div className="text-center p-6 space-y-2 text-[#86868B]">
                 <span className="text-xs font-medium text-[#F5F5F7] block">Volume Not Corrected</span>
-                <span className="text-[11px] block">
-                  Run Correction to generate deskewed volume
-                </span>
+                <span className="text-[11px] block">Run Correction to generate deskewed volume</span>
               </div>
             ) : correctedImageError ? (
               <div className="text-center p-6 space-y-2 text-[#86868B]">
-                <span className="text-xs font-medium text-[#F5F5F7] block">Volume Not Corrected</span>
-                <span className="text-[11px] block">
-                  Run Correction to generate deskewed volume
-                </span>
+                <span className="text-xs font-medium text-[#F5F5F7] block">Corrected Preview Unavailable</span>
+                <span className="text-[11px] block">Select another slice to retry</span>
               </div>
             ) : (
               <img
@@ -1517,19 +1520,12 @@ const SegmentStepView: React.FC<SegmentStepViewProps> = ({
   };
 
   const effectiveVersion = `${segVersion}_${opacity}_${visibleIds.join('-')}`;
-  const effectiveVisibleIds =
-    visibleIds.length > 0
-      ? visibleIds
-      : structures.length > 0
-        ? structures.map((st) => st.id)
-        : undefined;
-
   const overlayUrl = api.getOverlaySliceUrl(
     activeCase.case_id,
     axis,
     sliceIndex,
     opacity,
-    effectiveVisibleIds,
+    visibleIds,
     effectiveVersion
   );
 

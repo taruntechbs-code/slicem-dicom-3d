@@ -173,7 +173,7 @@ export const ValidationDashboard: React.FC = () => {
         <div className="py-20 rounded-2xl bg-[#141416] border border-white/[0.08] flex flex-col items-center justify-center text-center p-6 space-y-3">
           <span className="text-sm font-medium text-[#F5F5F7]">No Benchmark Selected</span>
           <p className="text-xs text-[#86868B] max-w-sm">
-            Execute the 3-case synthetic phantom suite to evaluate geometric deskewing, motion SVR, and segmentation accuracy.
+            Run three synthetic phantoms to measure deskewing, motion correction, and segmentation accuracy.
           </p>
           <button
             onClick={handleRunPhantom}

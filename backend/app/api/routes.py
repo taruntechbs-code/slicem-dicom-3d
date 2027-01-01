@@ -405,8 +405,10 @@ def _correct_case(case_dir: Path, case_report: CaseReport, req: CorrectionReques
 
 @router.get("/cases/{case_id}", response_model=CaseReport)
 @router.get("/cases/{case_id}/report", response_model=CaseReport)
-def get_case(case_id: str) -> CaseReport:
+def get_case(case_id: str, response: Response, download: bool = False) -> CaseReport:
     """Fetch an individual case report by ID."""
+    if download:
+        response.headers["Content-Disposition"] = f'attachment; filename="{case_id}_report.json"'
     return _present_case_report(config.WORKSPACE_DIR / case_id, _read_case_report(case_id))
 
 
@@ -732,7 +734,7 @@ def get_overlay_slice(
     axis: str,
     index: int,
     opacity: float = Query(0.45, ge=0.0, le=1.0),
-    visible_ids: Optional[str] = Query(None, description="Comma-separated structure IDs to display"),
+    visible_ids: Optional[str] = Query(None, description="Comma-separated structure IDs. Omit for all, or pass an empty value for none."),
 ) -> Response:
     """Render a 2D anatomical slice blended with multi-label segmentation mask overlay.
 
@@ -804,7 +806,7 @@ def get_overlay_slice(
 
     # 4. Blend multi-label masks if labels.nii.gz exists
     labels_path = case_dir / "labels.nii.gz"
-    if labels_path.is_file() and opacity > 1e-3:
+    if labels_path.is_file() and opacity > 1e-3 and visible_ids != "":
         lbl_img = sitk.ReadImage(str(labels_path))
         lbl_vol = sitk.GetArrayFromImage(lbl_img)
 
@@ -819,7 +821,7 @@ def get_overlay_slice(
 
         # Parse visible structure IDs
         visible_set: Optional[set] = None
-        if visible_ids is not None and visible_ids.strip():
+        if visible_ids is not None:
             visible_set = {
                 int(x.strip()) for x in visible_ids.split(",") if x.strip().isdigit()
             }

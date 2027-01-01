@@ -858,7 +858,6 @@ def analyze_dicom_series(
         spacing_mismatch_mm=spacing_mismatch_mm,
         missing_slice_indices=missing_slice_indices,
         gantry_tilt_deg=gantry_tilt_deg,
-        isotropic_spacing_mm=min(first_slice.pixel_spacing) if first_slice.pixel_spacing else None,
         warnings=warnings,
     )
 

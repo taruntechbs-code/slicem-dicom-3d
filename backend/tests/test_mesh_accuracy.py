@@ -39,3 +39,14 @@ def test_stagewise_benchmark_includes_independent_holdout_and_preserves_voxel_gr
         assert row["stages"]["final"]["topology"] == "passed"
     for fixture in {r["fixture"] for r in result["results"]}:
         assert len({r["voxel_volume_mm3"] for r in result["results"] if r["fixture"] == fixture}) == 1
+
+    legacy_box = next(row for row in result["results"] if row["fixture"] == "oblique-box" and row["setting"] == "published")
+    assert legacy_box["voxel_volume_error_pct"] == pytest.approx(17.848958333)
+    assert legacy_box["stages"]["extraction"]["signed_volume_error_pct"] > 17
+    phases = result["box_grid_phase_sweep"]
+    assert len({row["grid_phase_voxels_per_axis"] for row in phases}) == 8
+    for row in phases:
+        assert row["stages"]["final"]["reference_volume_mm3"] == 6048
+        assert row["stages"]["final"]["topology"] == "passed"
+        assert abs(row["voxel_volume_error_pct"]) < 4
+        assert abs(row["stages"]["final"]["signed_volume_error_pct"]) < 4

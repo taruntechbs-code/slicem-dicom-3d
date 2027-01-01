@@ -191,9 +191,10 @@ export const api = {
     caseId: string,
     stage: 'raw' | 'corrected',
     axis: 'axial' | 'coronal' | 'sagittal',
-    index: number
+    index: number,
+    revision?: number
   ): string =>
-    `${API_BASE_URL}/api/cases/${encodeURIComponent(caseId)}/slice/${stage}/${axis}/${index}`,
+    `${API_BASE_URL}/api/cases/${encodeURIComponent(caseId)}/slice/${stage}/${axis}/${index}${revision === undefined ? '' : `?v=${revision}`}`,
 
   /**
    * Fetch total slice count along a given orthogonal plane by inspecting X-Slice-Count response header.
@@ -201,11 +202,12 @@ export const api = {
   fetchSliceCount: async (
     caseId: string,
     stage: 'raw' | 'corrected',
-    axis: 'axial' | 'coronal' | 'sagittal'
+    axis: 'axial' | 'coronal' | 'sagittal',
+    revision?: number
   ): Promise<number> => {
     try {
       const res = await fetch(
-        `${API_BASE_URL}/api/cases/${encodeURIComponent(caseId)}/slice/${stage}/${axis}/0`,
+        api.getOrthogonalSliceUrl(caseId, stage, axis, 0, revision),
         { method: 'HEAD' }
       );
       if (res.ok) {
@@ -254,7 +256,7 @@ export const api = {
     version?: string | number
   ): string => {
     let url = `${API_BASE_URL}/api/cases/${encodeURIComponent(caseId)}/overlay/${axis}/${index}?opacity=${opacity}`;
-    if (visibleIds && visibleIds.length > 0) {
+    if (visibleIds !== undefined) {
       url += `&visible_ids=${visibleIds.join(',')}`;
     }
     if (version !== undefined && version !== null) {
@@ -316,7 +318,7 @@ export const api = {
    * Get direct URL to download report.json.
    */
   getReportDownloadUrl: (caseId: string): string =>
-    `${API_BASE_URL}/api/cases/${encodeURIComponent(caseId)}/report`,
+    `${API_BASE_URL}/api/cases/${encodeURIComponent(caseId)}/report?download=true`,
 
   /**
    * List all saved benchmark runs.

@@ -174,6 +174,12 @@ def test_api_segmentation_and_overlay(tmp_path: Path, monkeypatch: pytest.Monkey
     assert int(ov_res.headers["X-Slice-Count"]) >= 50
     # PNG signature check
     assert ov_res.content[:8] == b"\x89PNG\r\n\x1a\n"
+    middle = int(ov_res.headers["X-Slice-Count"]) // 2
+    overlay_url = f"/api/cases/{case_id}/overlay/axial/{middle}"
+    visible = client.get(overlay_url)
+    hidden = client.get(overlay_url, params={"visible_ids": ""})
+    grayscale = client.get(overlay_url, params={"opacity": 0})
+    assert visible.content != hidden.content == grayscale.content
 
     # Also test coronal and sagittal overlay
     ov_cor = client.get(f"/api/cases/{case_id}/overlay/coronal/64")

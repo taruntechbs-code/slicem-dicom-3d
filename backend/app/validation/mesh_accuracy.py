@@ -20,6 +20,7 @@ FIXTURES = (
 )
 SETTINGS = {"published": (20, .1, .5), "mild": (12, .1, .5), "less-decimation": (20, .1, .25)}
 BACKEND_STAGES = ("extraction", "smoothing", "decimation", "repair", "final")
+BOX_GRID_PHASES = (np.arange(8) + 0.5) / 8
 
 
 def _distance(points, extent, box):
@@ -51,44 +52,63 @@ def score_surface(mesh, center, basis, extent, box=False):
     }
 
 
-def run_mesh_accuracy():
-    results = []
-    with TemporaryDirectory(prefix="slicem-mesh-accuracy-") as temporary:
-        for name, spacing, angle, extent, box in FIXTURES:
-            case = Path(temporary) / name
-            case.mkdir()
-            c, s = np.cos(angle), np.sin(angle)
-            basis = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
-            size = np.ceil(2 * (np.array(extent) + 5) / spacing).astype(int) + 1
-            z, y, x = np.indices(size[::-1])
-            xyz = np.stack((x, y, z), axis=-1) * spacing - (size - 1) * np.array(spacing) / 2
-            image = sitk.GetImageFromArray((_distance(xyz, np.array(extent), box) <= 0).astype(np.uint8))
-            center = np.array([-24., 50., 7.])
-            image.SetSpacing(spacing)
-            image.SetDirection(basis.ravel())
-            image.SetOrigin(center - basis @ ((size - 1) * np.array(spacing) / 2))
-            sitk.WriteImage(image, case / "labels.nii.gz")
-            mask = sitk.GetArrayViewFromImage(image)
-            for setting, (iterations, pass_band, reduction) in SETTINGS.items():
-                stages = {}
-                def observe(label, stage, surface):
-                    assert label == 1
-                    stages[stage] = score_surface(surface, center, basis, extent, box)
+def _measure_fixture(case, fixture, settings, grid_phase=0.0):
+    name, spacing, angle, extent, box = fixture
+    case.mkdir()
+    c, s = np.cos(angle), np.sin(angle)
+    basis = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+    size = np.ceil(2 * (np.array(extent) + 5) / spacing).astype(int) + 1
+    grid_origin = (grid_phase - (size - 1) / 2) * np.asarray(spacing)
+    z, y, x = np.indices(size[::-1])
+    xyz = np.stack((x, y, z), axis=-1) * spacing + grid_origin
+    mask = _distance(xyz, np.array(extent), box) <= 0
+    image = sitk.GetImageFromArray(mask.astype(np.uint8))
+    center = np.array([-24., 50., 7.])
+    image.SetSpacing(spacing)
+    image.SetDirection(basis.ravel())
+    image.SetOrigin(center + basis @ grid_origin)
+    sitk.WriteImage(image, case / "labels.nii.gz")
+    voxel_volume = float(np.count_nonzero(mask) * np.prod(spacing))
 
-                result, = generate_structure_meshes(
-                    case, iterations, pass_band, reduction, observe_stage=observe,
-                )
-                if not result["mesh_files"]:
-                    raise RuntimeError(f"Synthetic reconstruction failed for {name}, {setting}")
-                results.append({
-                    "fixture": name, "setting": setting, "parameters": [iterations, pass_band, reduction],
-                    "spacing_mm_xyz": spacing, "voxel_volume_mm3": float(np.count_nonzero(mask) * np.prod(spacing)),
-                    "stages": {stage: stages.get(stage) for stage in BACKEND_STAGES},
-                })
+    for setting in settings:
+        parameters = SETTINGS[setting]
+        stages = {}
+
+        def observe(label, stage, surface):
+            assert label == 1
+            stages[stage] = score_surface(surface, center, basis, extent, box)
+
+        result, = generate_structure_meshes(case, *parameters, observe_stage=observe)
+        if not result["mesh_files"]:
+            raise RuntimeError(f"Synthetic reconstruction failed for {name}, {setting}")
+        reference_volume = stages["final"]["reference_volume_mm3"]
+        yield {
+            "fixture": name, "setting": setting, "parameters": parameters,
+            "spacing_mm_xyz": spacing, "voxel_volume_mm3": voxel_volume,
+            "voxel_volume_error_pct": 100 * (voxel_volume - reference_volume) / reference_volume,
+            "stages": {stage: stages.get(stage) for stage in BACKEND_STAGES},
+        }
+
+
+def run_mesh_accuracy():
+    with TemporaryDirectory(prefix="slicem-mesh-accuracy-") as temporary:
+        root = Path(temporary)
+        results = [
+            row for fixture in FIXTURES
+            for row in _measure_fixture(root / fixture[0], fixture, SETTINGS)
+        ]
+        # Keep the original box as a worst-aligned control. Move only the
+        # voxel lattice through a full voxel interval along each image axis.
+        box = next(fixture for fixture in FIXTURES if fixture[-1])
+        phases = []
+        for index, phase in enumerate(BOX_GRID_PHASES):
+            row, = _measure_fixture(root / f"box-phase-{index}", box, ("published",), float(phase))
+            phases.append({"grid_phase_voxels_per_axis": float(phase), **row})
     return {
         "method": "Analytical sphere or box, LPS mm, sampled vertices and triangle centroids",
         "missing_decimation": "The optional backend did not expose a decimated surface",
         "results": results,
+        "box_grid_phase_sweep": phases,
     }
 
 

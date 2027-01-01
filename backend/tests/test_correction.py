@@ -164,6 +164,8 @@ def test_api_correction_and_orthogonal_slices(tmp_path: Path, monkeypatch: pytes
     assert post_res.status_code == 200
     case_data = post_res.json()
     case_id = case_data["case_id"]
+    assert case_data["geometry"]["isotropic_spacing_mm"] is None
+    assert case_data["motion"]["status"] == "PENDING"
 
     # Verify 404 before correction has been executed
     pre_slice_res = client.get(f"/api/cases/{case_id}/slice/corrected/axial/0")

@@ -34,7 +34,9 @@ SliceM solves common clinical pitfalls in 3D anatomical reconstruction:
 4. **Patient Motion Artifacts**: SliceM estimates a robust physical trajectory from reliable slice foregrounds and corrects abrupt in-plane translations. The available measurements depend on scene content and slice coverage.
 5. **Mesh topology**: SliceM uses `vtkFlyingEdges3D`, VTK windowed-sinc smoothing, and optional PyMeshLab decimation and repair. Final indexed triangles are checked for defects in edge incidence, vertex links, and winding.
 
-Mesh reports separate indexed topology from orientation and measurement eligibility. The legacy `watertight` flag means edge closure, and `manifold` indicates basic geometry and closed indexed 2-manifold checks. Both refer to newly validated meshes when `mesh_validation` is present. Older reports remain readable. Self-intersection is currently unchecked, and eligible surface-integral volumes and sphericity estimates are provisional. Voxel volumes are reported independently.
+Mesh reports separate indexed topology from orientation and measurement eligibility. The legacy `watertight` flag means edge closure, and `manifold` indicates basic geometry and closed indexed 2-manifold checks. Both refer to newly validated meshes when `mesh_validation` is present. Older reports remain readable. Eligible surface-integral volumes and sphericity estimates are provisional. Voxel volumes are reported independently.
+
+Self-intersection remains `not_checked`. PyMeshLab 2025.7.post1 detected crossing triangles and missed a fully contained coplanar triangle and a coplanar overlap across a shared edge. VTK 9.3.1's triangle predicate reported both an overlap and ordinary shared-edge adjacency as intersections, and missed an isolated nonadjacent point contact. VTK's surface intersection filter requires inputs without overlapping coplanar cells. These checks alone cannot certify exported surfaces. [VTK 9.3 surface intersection documentation](https://vtk.org/doc/nightly/release/9.3/html/classvtkIntersectionPolyDataFilter.html)
 
 ```
 ┌─────────────────┐     ┌──────────────────┐     ┌───────────────────┐     ┌───────────────────┐     ┌────────────────────────┐
@@ -183,7 +185,9 @@ The three synthetic cases recorded Dice of 0.98869 (clean), 0.98768 (tilted), an
 
 The mesh benchmark samples vertices and triangle centroids against analytical sphere and box surfaces in patient LPS millimetres. Its distance quantiles are one-way sample statistics. The JSON includes topology, signed and eligible mesh volumes, separate voxel volume, and face counts by stage and smoothing profile. Decimation stage measurements depend on the optional mesh backend.
 
-Milder smoothing reduced absolute sphere volume error from 0.91% to 0.21% while increasing sampled p95 surface distance from 0.18 mm to 0.25 mm. The published profile retained a +17.10% signed volume error on the oblique box. SliceM keeps the published smoothing profile. Face reduction retains the smoothed surface if the candidate changes checked topology or orientation, or exceeds a 2% eligible signed volume drift relative to the smoothed surface. This budget applies to the reduction stage, and final mesh volumes remain provisional.
+Milder smoothing reduced absolute sphere volume error from 0.91% to 0.21% while increasing sampled p95 surface distance from 0.18 mm to 0.25 mm. SliceM keeps the published smoothing profile. Face reduction retains the smoothed surface if the candidate changes checked topology or orientation, or exceeds a 2% eligible signed volume drift relative to the smoothed surface. This budget applies to the reduction stage, and final mesh volumes remain provisional.
+
+The original oblique-box control includes samples on both opposing faces along two axes. Counting the foreground voxels as full cells yields +17.85% volume error relative to the 6,048 mm³ analytical box. The extracted mesh has +17.28% error and the final mesh has +17.10%. The benchmark preserves this control and repeats the same reconstruction at eight midpoint offsets along the lattice diagonal, spanning one voxel interval in each axis. The final mesh error ranges from −2.90% to +3.18%, with a mean of −1.38%. This sweep measures sensitivity to grid placement. Binary labels lack the subvoxel boundary measurements needed to recover the true box from the original mask. Production meshing settings and all original fixture results are preserved.
 
 ### Run Paired NIfTI Dataset Benchmark
 ```bash
@@ -198,6 +202,8 @@ The dataset runner reports discovered, evaluated, rejected, and failed cases. Su
 ### Case Storage and Public Deployment
 
 The Hugging Face Space and `SLICEM_PUBLIC_DEMO=1` serve synthetic cases only. The frontend checks `/api/capabilities` before exposing DICOM uploads. The local launcher binds the backend to loopback by default. Keep any remote private backend behind authentication and use a restricted storage location via `SLICEM_WORKSPACE_DIR`. DICOM headers and images can contain identifying data.
+
+The private workspace accepts a ZIP or multiple DICOM files. Correction publishes the resampled spacing and enables the corrected previews. Changing the spacing and rerunning correction refreshes the previews and invalidates derived results. In Inspect, the PDF, JSON and ZIP controls download separate exports. The ZIP includes the published mesh files and report.
 
 The private uploader limits DICOM input to 256 MiB, expanded archive data to 768 MiB, and entries to 4,096. Case stages publish under a per-case lock. Successful upstream reruns invalidate downstream artifacts. If a process stops during publication, the API blocks that case. An operator can inspect `.publication.json` and the indicated `.stage-*` directory, retain a backup, and recover a consistent generation before reopening the case.
 
