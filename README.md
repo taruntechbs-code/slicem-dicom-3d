@@ -143,7 +143,7 @@ The isolated model worker uses nnU-Net's `predict_from_files_sequential` for pre
 
 ### Reconstruction Quality
 
-In **Meshing Parameters**, Fast targets 40% triangle retention, Balanced 50%, and High Quality 90%. These presets act on the current segmentation. Inspect defaults to High Quality after TotalSegmentator Full and Balanced for other engines. The named profiles check smoothing displacement against 0.75 voxel in grid coordinates and check topology, orientation and 2% eligible volume drift against the extracted mesh. Decimation applies its own topology and 2% eligible volume-drift checks. The viewer's **Smooth Lighting** control changes shading normals while preserving vertex positions, physical measurements and exports.
+In **Meshing Parameters**, Fast targets 40% triangle retention, Balanced 50%, and High Quality 90%. These presets act on the current segmentation. Inspect defaults to High Quality after TotalSegmentator Full and Balanced for other engines. Named profiles cap each proposed smoothing shift at 0.75 voxel in grid coordinates. They reduce movement near reversed triangles and try progressively weaker smoothing if geometry, topology, or the 2% signed volume-drift budget would be exceeded. Meshes that still fail those checks keep the extracted surface. Final decimation is checked against both the accepted smoothing surface and the extracted surface. The viewer's **Smooth Lighting** control changes shading normals while preserving vertex positions, physical measurements and exports.
 
 ---
 
@@ -193,7 +193,7 @@ The three synthetic cases recorded Dice of 0.98869 (clean), 0.98768 (tilted), an
   --profiles --output "$benchmark_root/mesh-accuracy.json")
 ```
 
-The mesh benchmark samples vertices and triangle centroids against analytical sphere and box surfaces in patient LPS millimetres. Its distance quantiles are one-way sample statistics. The JSON includes topology, signed and eligible mesh volumes, separate voxel volume, and face counts by stage and smoothing profile. Decimation stage measurements depend on the optional mesh backend.
+The mesh benchmark samples vertices and triangle centroids against analytical sphere and box surfaces in patient LPS millimetres. Its distance quantiles are one-way sample statistics. The JSON includes topology, signed and eligible mesh volumes, separate voxel volume, and face counts by stage and smoothing profile. Named-profile runs record both the proposed and accepted smoothing surfaces. Decimation stage measurements depend on the optional mesh backend.
 
 Milder smoothing reduced absolute sphere volume error from 0.91% to 0.21% while increasing sampled p95 surface distance from 0.18 mm to 0.25 mm. SliceM keeps the published smoothing profile. Face reduction retains the smoothed surface if the candidate changes checked topology or orientation, or exceeds a 2% eligible signed volume drift relative to the smoothed surface. This budget applies to the reduction stage, and final mesh volumes remain provisional.
 

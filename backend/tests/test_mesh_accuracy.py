@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 import trimesh
 
-from app.core.mesh import _prefer_reference
+from app.core.mesh import MAX_SMOOTHING_VOXEL_FRACTION, _adaptive_smoothing, _prefer_reference
 from app.core.mesh_validation import validate_mesh
 from app.validation.mesh_accuracy import run_mesh_accuracy, score_surface
 
@@ -30,6 +30,59 @@ def test_measured_face_reduction_gate_preserves_eligible_geometry():
     assert _prefer_reference(opened, initial) is None
 
 
+def test_adaptive_smoothing_caps_an_outlier_without_discarding_safe_motion():
+    raw = trimesh.creation.icosphere(subdivisions=2, radius=12)
+    raw_points = raw.vertices.copy()
+    spacing = (0.5, 1.0, 2.0)
+    proposed = raw.vertices.copy()
+    proposed[0] += (0.5, 0.0, 1.5)
+    proposed[1] += (0.0, 0.15, 0.0)
+
+    initial = validate_mesh(raw.vertices, raw.faces)
+    smoothed, warning = _adaptive_smoothing(raw, proposed, spacing, initial)
+    shifts = np.linalg.norm((smoothed.vertices - raw.vertices) / spacing, axis=1)
+    assert warning is None
+    assert shifts[0] == pytest.approx(MAX_SMOOTHING_VOXEL_FRACTION)
+    assert shifts.max() <= MAX_SMOOTHING_VOXEL_FRACTION
+    assert smoothed.vertices[1] == pytest.approx(proposed[1])
+    assert np.array_equal(smoothed.faces, raw.faces)
+    assert np.array_equal(raw.vertices, raw_points)
+
+
+def test_adaptive_smoothing_backs_off_before_excessive_volume_drift():
+    raw = trimesh.creation.icosphere(subdivisions=2, radius=12)
+    initial = validate_mesh(raw.vertices, raw.faces)
+    proposed = raw.vertices * 0.93
+
+    smoothed, warning = _adaptive_smoothing(raw, proposed, (1.0, 1.0, 1.0), initial)
+    final = validate_mesh(smoothed.vertices, smoothed.faces)
+    displacement = np.linalg.norm(smoothed.vertices - raw.vertices, axis=1)
+    assert warning is None
+    assert 0 < displacement.max() < 0.75
+    assert final.signed_volume_mm3 < initial.signed_volume_mm3
+    assert final.signed_volume_mm3 >= 0.98 * initial.signed_volume_mm3
+    assert final.face_component_count == initial.face_component_count
+    assert final.validation_status == initial.validation_status == "passed"
+
+
+def test_adaptive_smoothing_dampens_a_local_fold_without_weakening_other_vertices():
+    raw = trimesh.creation.box(extents=(4, 4, 4)).subdivide().subdivide().subdivide()
+    fold, = np.flatnonzero(np.all(raw.vertices == (2, 0, 0), axis=1))
+    safe, = np.flatnonzero(np.all(raw.vertices == (-2, 0, 0), axis=1))
+    proposed = raw.vertices.copy()
+    proposed[fold, 1] += 0.7
+    proposed[safe, 2] += 0.15
+
+    initial = validate_mesh(raw.vertices, raw.faces)
+    smoothed, warning = _adaptive_smoothing(raw, proposed, (1.0, 1.0, 1.0), initial)
+    alignment = np.einsum("ij,ij->i", raw.face_normals, smoothed.face_normals)
+    assert warning is None
+    assert 0.0 < smoothed.vertices[fold, 1] < proposed[fold, 1]
+    assert smoothed.vertices[safe] == pytest.approx(proposed[safe])
+    assert np.all(alignment > 0)
+    assert np.array_equal(smoothed.faces, raw.faces)
+
+
 def test_stagewise_benchmark_includes_independent_holdout_and_preserves_voxel_grid():
     result = run_mesh_accuracy(include_profiles=True)
     assert len(result["results"]) == 12
@@ -55,5 +108,6 @@ def test_stagewise_benchmark_includes_independent_holdout_and_preserves_voxel_gr
 
     sphere = {r["setting"]: r for r in result["reconstruction_profiles"] if r["fixture"] == "sphere"}
     for row in sphere.values():
+        assert row["stages"]["smoothing_accepted"]["topology"] == "passed"
         assert row["stages"]["final"]["topology"] == "passed"
     assert sphere["high_quality"]["stages"]["final"]["triangles"] >= sphere["balanced"]["stages"]["final"]["triangles"]

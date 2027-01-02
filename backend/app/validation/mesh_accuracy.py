@@ -84,11 +84,14 @@ def _measure_fixture(case, fixture, settings, grid_phase=0.0, use_profiles=False
         if not result["mesh_files"]:
             raise RuntimeError(f"Synthetic reconstruction failed for {name}, {setting}")
         reference_volume = stages["final"]["reference_volume_mm3"]
+        recorded_stages = {stage: stages.get(stage) for stage in BACKEND_STAGES}
+        if use_profiles:
+            recorded_stages["smoothing_accepted"] = stages["smoothing_accepted"]
         yield {
             "fixture": name, "setting": setting, "parameters": parameters,
             "spacing_mm_xyz": spacing, "voxel_volume_mm3": voxel_volume,
             "voxel_volume_error_pct": 100 * (voxel_volume - reference_volume) / reference_volume,
-            "stages": {stage: stages.get(stage) for stage in BACKEND_STAGES},
+            "stages": recorded_stages,
         }
 
 

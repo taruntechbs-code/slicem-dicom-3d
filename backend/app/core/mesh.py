@@ -19,6 +19,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 import numpy as np
 import SimpleITK as sitk
 import trimesh
+from scipy.spatial import cKDTree
 
 from app.core.segment import get_canonical_structure_color
 from app.core.mesh_validation import validate_mesh
@@ -36,6 +37,7 @@ from vtkmodules.vtkFiltersCore import (
 logger = logging.getLogger(__name__)
 MAX_DECIMATION_VOLUME_DRIFT = 0.02
 MAX_SMOOTHING_VOXEL_FRACTION = 0.75
+SMOOTHING_STRENGTHS = (1.0, 0.5, 0.25, 0.125, 0.0625)
 MeshProfile = Literal["fast", "balanced", "high_quality"]
 MESH_PROFILES: dict[MeshProfile, tuple[int, float, float]] = {
     "fast": (15, 0.10, 0.60),
@@ -127,6 +129,7 @@ def _repair_and_decimate(
 
 def _prefer_reference(
     reference: MeshValidationReport, candidate: MeshValidationReport, stage: str = "Face reduction",
+    *, check_signed_integral: bool = False,
 ) -> str | None:
     """Protect checked topology, orientation and eligible signed volume."""
     if not reference.geometry_valid or not reference.closed_two_manifold or not reference.winding_consistent:
@@ -141,12 +144,58 @@ def _prefer_reference(
     if reference.volume_measurement_status == "provisional" and candidate.volume_measurement_status != "provisional":
         return f"{stage} made a previously available volume estimate unavailable."
     before, after = reference.signed_volume_mm3, candidate.signed_volume_mm3
-    if (
-        reference.volume_measurement_status == candidate.volume_measurement_status == "provisional"
-        and before is not None and after is not None and abs(after - before) > MAX_DECIMATION_VOLUME_DRIFT * before
-    ):
-        return f"{stage} exceeded the 2% volume drift budget relative to its input surface."
+    # A signed integral can protect relative geometry even when shell nesting
+    # prevents reporting it as a physical mesh volume.
+    if before is not None and (check_signed_integral or reference.volume_measurement_status == "provisional"):
+        if after is None or abs(after - before) > MAX_DECIMATION_VOLUME_DRIFT * abs(before):
+            return f"{stage} exceeded the 2% volume drift budget relative to its input surface."
     return None
+
+
+def _adaptive_smoothing(
+    extracted: trimesh.Trimesh,
+    proposal: np.ndarray,
+    spacing: tuple[float, float, float],
+    reference: MeshValidationReport,
+) -> tuple[trimesh.Trimesh, str | None]:
+    """Bound corresponding vertex offsets and back off if the result is unsafe."""
+    if not (reference.geometry_valid and reference.closed_two_manifold and reference.winding_consistent):
+        return extracted, "Smoothing requires valid closed topology and consistent winding."
+    if proposal.shape != extracted.vertices.shape or not np.isfinite(proposal).all():
+        return extracted, "Smoothing could not match the extracted vertices."
+
+    offsets = proposal - extracted.vertices
+    magnitudes = np.linalg.norm(offsets / spacing, axis=1)
+    # Allow for floating-point rounding when adding offsets to physical coordinates.
+    limit = MAX_SMOOTHING_VOXEL_FRACTION - 1e-9
+    bounded = offsets * (limit / np.maximum(magnitudes, limit))[:, None]
+    if not np.any(bounded):
+        return extracted, None
+
+    original_cross = trimesh.triangles.cross(extracted.triangles)
+
+    def reversed_faces(vertices: np.ndarray) -> np.ndarray:
+        moved_cross = trimesh.triangles.cross(vertices[extracted.faces])
+        return np.einsum("ij,ij->i", original_cross, moved_cross) <= 0
+
+    # A tight bend can reverse a small number of triangles. Dampen their
+    # corners first so an isolated fold does not weaken the whole surface.
+    for _ in range(3):
+        reversed_mask = reversed_faces(extracted.vertices + bounded)
+        if not np.any(reversed_mask):
+            break
+        bounded[np.unique(extracted.faces[reversed_mask])] *= 0.5
+
+    for strength in SMOOTHING_STRENGTHS:
+        positions = extracted.vertices + strength * bounded
+        if np.any(reversed_faces(positions)):
+            continue
+        candidate = extracted.copy()
+        candidate.vertices = positions
+        checked = validate_mesh(candidate.vertices, candidate.faces)
+        if _prefer_reference(reference, checked, "Smoothing", check_signed_integral=True) is None:
+            return candidate, None
+    return extracted, "Smoothing could not preserve checked geometry within the displacement and volume limits."
 
 
 def generate_structure_meshes(
@@ -273,6 +322,9 @@ def generate_structure_meshes(
             fe.Update()
             extracted = _polydata_to_trimesh(fe.GetOutput()) if profile or observe_stage else None
             if extracted is not None:
+                if profile is not None:
+                    trimesh.repair.fix_normals(extracted)
+                    trimesh.repair.fix_winding(extracted)
                 observe("extraction", extracted)
 
             # 3. VTK windowed-sinc smoothing
@@ -285,27 +337,30 @@ def generate_structure_meshes(
             smooth.NormalizeCoordinatesOn()
             smooth.Update()
 
-            # 4. Convert smoothed surface to trimesh
-            mesh = _polydata_to_trimesh(smooth.GetOutput())
-            observe("smoothing", mesh)
+            # 4. Bound the proposed motion before decimation can change vertex IDs.
             smoothing_warning = None
+            extraction_check = None
             if profile is not None and extracted is not None:
+                extraction_check = validate_mesh(extracted.vertices, extracted.faces)
                 original_points = vtk_to_numpy(fe.GetOutput().GetPoints().GetData())
                 smoothed_points = vtk_to_numpy(smooth.GetOutput().GetPoints().GetData())
-                if original_points.shape != smoothed_points.shape or np.max(
-                    np.linalg.norm((smoothed_points - original_points) / spacing, axis=1),
-                ) > MAX_SMOOTHING_VOXEL_FRACTION:
-                    smoothing_warning = "Smoothing exceeded the vertex displacement budget."
+                mesh = extracted
+                # Trimesh can weld or reorder points. Match back to the unchanged
+                # VTK grid before using the filter's point-index correspondence.
+                distances, indices = cKDTree(original_points).query(extracted.vertices)
+                if original_points.shape == smoothed_points.shape and np.all(distances == 0):
+                    proposed = smoothed_points[indices]
+                    if observe_stage is not None:
+                        proposal = extracted.copy()
+                        proposal.vertices = proposed
+                        observe("smoothing", proposal)
+                    mesh, smoothing_warning = _adaptive_smoothing(extracted, proposed, spacing, extraction_check)
                 else:
-                    trimesh.repair.fix_normals(extracted)
-                    trimesh.repair.fix_normals(mesh)
-                    smoothing_warning = _prefer_reference(
-                        validate_mesh(extracted.vertices, extracted.faces),
-                        validate_mesh(mesh.vertices, mesh.faces),
-                        "Smoothing",
-                    )
-                if smoothing_warning:
-                    mesh = extracted
+                    smoothing_warning = "Smoothing could not match the extracted vertices."
+                observe("smoothing_accepted", mesh)
+            else:
+                mesh = _polydata_to_trimesh(smooth.GetOutput())
+                observe("smoothing", mesh)
             reference = mesh.copy() if len(mesh.faces) > 100 and target_reduction > 0 else None
 
             # 5. Decimation & topological hole repair
@@ -323,11 +378,17 @@ def generate_structure_meshes(
             patient_mesh = mesh.copy()
             patient_mesh.apply_transform(local_to_patient)
             validation = validate_mesh(patient_mesh.vertices, patient_mesh.faces)
-            if reference is not None and len(mesh.faces) < len(reference.faces):
+            if reference is not None and (profile is not None or len(mesh.faces) < len(reference.faces)):
                 trimesh.repair.fix_normals(reference)
                 trimesh.repair.fix_winding(reference)
                 checked_reference = validate_mesh(reference.vertices, reference.faces)
-                reason = _prefer_reference(checked_reference, validation)
+                reason = _prefer_reference(checked_reference, validation, check_signed_integral=profile is not None)
+                if reason is None and extraction_check is not None:
+                    reason = _prefer_reference(
+                        extraction_check, validation, "Final surface", check_signed_integral=True,
+                    )
+                    if validation.face_component_count != extraction_check.face_component_count:
+                        reason = "Final surface changed the extracted component count."
                 if reason:
                     mesh = reference
                     patient_mesh = reference.copy()
