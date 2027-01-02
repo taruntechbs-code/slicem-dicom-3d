@@ -7,12 +7,21 @@ import { StructureReport } from '../types/case';
 import { api } from '../lib/api';
 import { getStructureColor } from '../lib/colors';
 
-function disposeMeshes(root: THREE.Object3D) {
+const GRID_SIZE = 200;
+const WIRE_HIGHLIGHT = new THREE.Color(0xffffff);
+
+interface StructureDisplay {
+  group: THREE.Group;
+  solid: THREE.Object3D;
+  wire?: { group: THREE.Group; material: THREE.LineBasicMaterial };
+}
+
+function disposeModel(root: THREE.Object3D) {
   const materials = new Set<THREE.Material>();
   const geometries = new Set<THREE.BufferGeometry>();
   const textures = new Set<THREE.Texture>();
   root.traverse((node) => {
-    if (!(node instanceof THREE.Mesh)) return;
+    if (!(node instanceof THREE.Mesh || node instanceof THREE.LineSegments)) return;
     geometries.add(node.geometry);
     for (const material of Array.isArray(node.material) ? node.material : [node.material]) {
       materials.add(material);
@@ -24,6 +33,23 @@ function disposeMeshes(root: THREE.Object3D) {
   textures.forEach((texture) => texture.dispose());
   materials.forEach((material) => material.dispose());
   geometries.forEach((geometry) => geometry.dispose());
+}
+
+function makeWireframe(display: StructureDisplay): NonNullable<StructureDisplay['wire']> {
+  const group = new THREE.Group();
+  const material = new THREE.LineBasicMaterial({ transparent: true, depthWrite: false, toneMapped: false });
+  display.group.updateWorldMatrix(true, true);
+  display.solid.traverse((node) => {
+    if (!(node instanceof THREE.Mesh)) return;
+    const edges = new THREE.LineSegments(new THREE.WireframeGeometry(node.geometry), material);
+    edges.matrixAutoUpdate = false;
+    // The case and structure groups have identity transforms. Carry the GLB
+    // node's transform over to the sibling wireframe group.
+    edges.matrix.copy(node.matrixWorld);
+    group.add(edges);
+  });
+  display.group.add(group);
+  return { group, material };
 }
 
 /** Smooth lighting normals only. Vertex positions and exported geometry stay intact. */
@@ -105,29 +131,37 @@ export const MeshViewport3D: React.FC<MeshViewport3DProps> = ({
   // References for Three.js state
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
-  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
   const meshesGroupRef = useRef<THREE.Group | null>(null);
   const gridRef = useRef<THREE.GridHelper | null>(null);
-  const meshMapRef = useRef<Map<number, THREE.Object3D>>(new Map());
-  const initialCamPosRef = useRef<{ pos: THREE.Vector3; target: THREE.Vector3 } | null>(null);
+  const meshMapRef = useRef<Map<number, StructureDisplay>>(new Map());
 
-  const showStructure = useCallback((object: THREE.Object3D, structure: StructureReport) => {
+  const showStructure = useCallback((display: StructureDisplay, structure: StructureReport) => {
     const state = presentation.current;
-    object.visible = state.visibleStructures[structure.id] ?? true;
+    display.group.visible = state.visibleStructures[structure.id] ?? true;
     const opacity = state.structureOpacities[structure.id] ?? 0.9;
     const selected = state.selectedStructureId === structure.id;
     const color = getStructureColor(structure);
-    object.traverse((node) => {
+    display.solid.visible = !state.wireframe;
+    if (state.wireframe && display.group.visible && !display.wire) {
+      display.wire = makeWireframe(display);
+    }
+    if (display.wire) {
+      display.wire.group.visible = state.wireframe;
+      display.wire.material.color.set(color).lerp(WIRE_HIGHLIGHT, selected ? 0.58 : 0.44);
+      display.wire.material.opacity = opacity;
+    }
+
+    display.solid.traverse((node) => {
       if (!(node instanceof THREE.Mesh)) return;
       const materials = Array.isArray(node.material) ? node.material : [node.material];
-      for (const mat of materials as THREE.MeshStandardMaterial[]) {
+      for (const mat of materials) {
+        if (!(mat instanceof THREE.MeshStandardMaterial)) continue;
         mat.color.set(color);
         if (mat.vertexColors || mat.transparent !== (opacity < 0.99)) mat.needsUpdate = true;
         mat.vertexColors = false;
         mat.roughness = 0.52;
         mat.metalness = 0.05;
-        mat.wireframe = state.wireframe;
         mat.opacity = opacity;
         mat.transparent = opacity < 0.99;
         mat.emissive.set(selected ? color : 0x000000);
@@ -136,51 +170,41 @@ export const MeshViewport3D: React.FC<MeshViewport3DProps> = ({
     });
   }, []);
 
-  // Frame and center camera on the bounding box of loaded meshes
+  // Fit the visible geometry using the limiting field of view so the mesh
+  // stays in frame as it rotates, including in a narrow viewport.
   const frameScene = useCallback(() => {
-    if (!meshesGroupRef.current || !cameraRef.current || !controlsRef.current) return;
+    const camera = cameraRef.current;
+    const controls = controlsRef.current;
+    if (!camera || !controls) return;
 
-    const box = new THREE.Box3().setFromObject(meshesGroupRef.current);
+    const box = new THREE.Box3();
+    const bounds = new THREE.Box3();
+    for (const display of meshMapRef.current.values()) {
+      if (display.group.visible) box.union(bounds.setFromObject(display.solid));
+    }
     if (box.isEmpty()) return;
 
-    const center = box.getCenter(new THREE.Vector3());
-    const size = box.getSize(new THREE.Vector3());
-    const maxDim = Math.max(size.x, size.y, size.z, 20.0);
+    const sphere = box.getBoundingSphere(new THREE.Sphere());
+    const radius = Math.max(sphere.radius, 0.0001);
+    const vertical = THREE.MathUtils.degToRad(camera.getEffectiveFOV()) / 2;
+    const horizontal = Math.atan(Math.tan(vertical) * camera.aspect);
+    const distance = 1.15 * radius / Math.sin(Math.min(vertical, horizontal));
+    const direction = new THREE.Vector3(0.7, 0.5, 0.9).normalize();
+    camera.position.copy(sphere.center).addScaledVector(direction, distance);
+    camera.near = radius / 100;
+    camera.far = distance * 40;
+    camera.updateProjectionMatrix();
+    controls.minDistance = radius / 20;
+    controls.maxDistance = distance * 20;
+    controls.target.copy(sphere.center);
+    controls.update();
 
-    // Auto-center orientation grid safely under the lowest anatomical vertex
-    if (gridRef.current) {
-      gridRef.current.position.set(center.x, box.min.y - 4.0, center.z);
+    const grid = gridRef.current;
+    if (grid) {
+      grid.position.set(sphere.center.x, box.min.y - radius * 0.08, sphere.center.z);
+      grid.scale.setScalar(3 * radius / GRID_SIZE);
     }
-
-    const fov = cameraRef.current.fov * (Math.PI / 180);
-    const cameraDistance = ((maxDim / 2) / Math.tan(fov / 2)) * 1.8;
-
-    const newPos = new THREE.Vector3(
-      center.x + cameraDistance * 0.7,
-      center.y + cameraDistance * 0.5,
-      center.z + cameraDistance * 0.9,
-    );
-
-    cameraRef.current.position.copy(newPos);
-    cameraRef.current.lookAt(center);
-    controlsRef.current.target.copy(center);
-    controlsRef.current.update();
-
-    initialCamPosRef.current = {
-      pos: newPos.clone(),
-      target: center.clone(),
-    };
   }, []);
-
-  const resetCamera = () => {
-    if (initialCamPosRef.current && cameraRef.current && controlsRef.current) {
-      cameraRef.current.position.copy(initialCamPosRef.current.pos);
-      controlsRef.current.target.copy(initialCamPosRef.current.target);
-      controlsRef.current.update();
-    } else {
-      frameScene();
-    }
-  };
 
   // Initialize Three.js scene, camera, lights, and animation loop
   useEffect(() => {
@@ -212,7 +236,6 @@ export const MeshViewport3D: React.FC<MeshViewport3DProps> = ({
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.1;
     container.appendChild(renderer.domElement);
-    rendererRef.current = renderer;
 
     // Controls
     const controls = new OrbitControls(camera, renderer.domElement);
@@ -238,7 +261,7 @@ export const MeshViewport3D: React.FC<MeshViewport3DProps> = ({
     scene.add(topLight);
 
     // Subtle orientation grid
-    const grid = new THREE.GridHelper(200, 20, 0x1c1c1e, 0x141416);
+    const grid = new THREE.GridHelper(GRID_SIZE, 20, 0x1c1c1e, 0x141416);
     grid.position.y = -40;
     scene.add(grid);
     gridRef.current = grid;
@@ -282,7 +305,11 @@ export const MeshViewport3D: React.FC<MeshViewport3DProps> = ({
       mouse.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
 
       raycaster.setFromCamera(mouse, camera);
-      const intersects = raycaster.intersectObjects(meshesGroup.children.filter((root) => root.visible), true);
+      // Keep triangle picking in wireframe mode, without competing line hits.
+      const solids = Array.from(meshMapRef.current.values())
+        .filter((display) => display.group.visible)
+        .map((display) => display.solid);
+      const intersects = raycaster.intersectObjects(solids, true);
 
       if (intersects.length > 0) {
         let obj: THREE.Object3D | null = intersects[0].object;
@@ -305,7 +332,10 @@ export const MeshViewport3D: React.FC<MeshViewport3DProps> = ({
       controls.dispose();
       gridRef.current?.dispose();
       renderer.dispose();
+      renderer.forceContextLoss();
       sceneRef.current = null;
+      cameraRef.current = null;
+      controlsRef.current = null;
       meshesGroupRef.current = null;
       gridRef.current = null;
       if (renderer.domElement && container.contains(renderer.domElement)) {
@@ -339,7 +369,7 @@ export const MeshViewport3D: React.FC<MeshViewport3DProps> = ({
       loader.load(api.getMeshAssetUrl(caseId, st.mesh_files.glb), (gltf) => {
         const root = gltf.scene;
         if (!active) {
-          disposeMeshes(root);
+          disposeModel(root);
           return;
         }
         root.userData = {structureId: st.id, name: st.name};
@@ -349,16 +379,18 @@ export const MeshViewport3D: React.FC<MeshViewport3DProps> = ({
             applyNormalShading(node.geometry, presentation.current.isSmoothed);
           }
         });
-        showStructure(root, st);
-        meshesGroup.add(root);
-        meshMapRef.current.set(st.id, root);
+        const display = { group: new THREE.Group(), solid: root };
+        display.group.add(root);
+        meshesGroup.add(display.group);
+        meshMapRef.current.set(st.id, display);
+        showStructure(display, st);
         settled();
       }, undefined, settled);
     });
     return () => {
       active = false;
       for (const root of [...meshesGroup.children]) {
-        disposeMeshes(root);
+        disposeModel(root);
         meshesGroup.remove(root);
       }
       meshMapRef.current.clear();
@@ -381,8 +413,8 @@ export const MeshViewport3D: React.FC<MeshViewport3DProps> = ({
   // Update loaded meshes in place without refetching the case assets.
   useEffect(() => {
     for (const structure of structures) {
-      const root = meshMapRef.current.get(structure.id);
-      if (root) showStructure(root, structure);
+      const display = meshMapRef.current.get(structure.id);
+      if (display) showStructure(display, structure);
     }
   }, [structures, visibleStructures, structureOpacities, wireframe, selectedStructureId, showStructure]);
 
@@ -420,7 +452,7 @@ export const MeshViewport3D: React.FC<MeshViewport3DProps> = ({
         </button>
 
         <button
-          onClick={resetCamera}
+          onClick={frameScene}
           className="p-1.5 rounded-full bg-[#1C1C1E]/80 hover:bg-[#2C2C2E] border border-white/[0.08] text-[#F5F5F7] backdrop-blur-xl transition-all duration-200 flex items-center justify-center"
           title="Reset Camera Framing"
         >
