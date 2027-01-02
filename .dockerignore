@@ -13,5 +13,6 @@ frontend/.vite
 Test zip files/
 *.zip
 *.tar.gz
+*.safetensors
 __pycache__/
 *.py[cod]

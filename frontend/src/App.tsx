@@ -9,7 +9,7 @@ import {
   Info,
 } from 'lucide-react';
 
-import { api, PhantomParams, PresetMeta } from './lib/api';
+import { api, CardiacModelOption, PhantomParams, PresetMeta } from './lib/api';
 import { CaseReport, HealthResponse } from './types/case';
 import { Stepper } from './components/Stepper';
 import { StatusBadge } from './components/StatusBadge';
@@ -1363,12 +1363,17 @@ const SegmentStepView: React.FC<SegmentStepViewProps> = ({
   const structures = activeCase.structures;
 
   const [engine, setEngine] = useState<string>('phantom_threshold');
+  const [cardiacModels, setCardiacModels] = useState<{ caseId: string; options: CardiacModelOption[] } | null>(null);
   const [roiPreset, setRoiPreset] = useState<'all' | 'abdominal' | 'cardiac'>('all');
   const calibratedHU = scan.modality === 'CT' && scan.intensity_unit === 'HU';
   const modelRoiAvailable = calibratedHU || scan.modality === 'MRI';
   const modelRequestAvailable = modelRoiAvailable || ['PT', 'NM', 'CBCT'].includes(scan.modality);
   const modelRequested = engine.startsWith('totalsegmentator');
+  const cardiacRequested = engine.startsWith('nnunet_custom');
+  const cardiacOptions = cardiacModels?.caseId === activeCase.case_id ? cardiacModels.options : [];
+  const cardiacModel = cardiacOptions.find((model) => engine === `nnunet_custom:${model.id}`);
   const engineDisabled = (modelRequested && !modelRequestAvailable)
+    || (cardiacRequested && !cardiacModel)
     || (engine === 'ct_bone_threshold' && !calibratedHU);
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [progressPercent, setProgressPercent] = useState<number>(0);
@@ -1384,6 +1389,17 @@ const SegmentStepView: React.FC<SegmentStepViewProps> = ({
   );
   const [imageError, setImageError] = useState<boolean>(false);
   const [segVersion, setSegVersion] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (scan.modality !== 'MRI') return;
+    let active = true;
+    api.getCaseCardiacModels(activeCase.case_id).then((options) => {
+      if (active) setCardiacModels({ caseId: activeCase.case_id, options });
+    }).catch(() => {
+      if (active) setCardiacModels({ caseId: activeCase.case_id, options: [] });
+    });
+    return () => { active = false; };
+  }, [activeCase.case_id, scan.modality]);
 
   useEffect(() => {
     if (structures.length > 0) {
@@ -1476,6 +1492,7 @@ const SegmentStepView: React.FC<SegmentStepViewProps> = ({
   }, [isRunning, activeCase.case_id, onCaseUpdated]);
 
   const handleStartSegmentation = async () => {
+    if (engineDisabled) return;
     setIsRunning(true);
     setErrorMessage(null);
     setProgressPercent(5);
@@ -1490,7 +1507,8 @@ const SegmentStepView: React.FC<SegmentStepViewProps> = ({
 
     try {
       const response = await api.startSegmentation(activeCase.case_id, {
-        engine,
+        engine: cardiacModel ? 'nnunet_custom' : engine,
+        cardiac_model: cardiacModel?.id,
         roi_subset,
         sync: false,
       });
@@ -1552,7 +1570,7 @@ const SegmentStepView: React.FC<SegmentStepViewProps> = ({
             <div className="flex items-center gap-1.5">
               <span className="text-[#86868B]">Engine:</span>
               <select
-                value={engine}
+                value={cardiacRequested && !cardiacModel ? 'nnunet_custom' : engine}
                 onChange={(e) => setEngine(e.target.value)}
                 disabled={isRunning}
                 className="bg-[#141416] border border-white/[0.08] text-[#F5F5F7] rounded-full px-2.5 py-1 text-xs outline-none hover:bg-[#2C2C2E] cursor-pointer"
@@ -1561,7 +1579,12 @@ const SegmentStepView: React.FC<SegmentStepViewProps> = ({
                 <option value="ct_bone_threshold" disabled={!calibratedHU}>CT Density Threshold (&gt; 300 HU)</option>
                 <option value="totalsegmentator_fast" disabled={!modelRequestAvailable}>TotalSegmentator Fast{scan.modality === 'CT' ? ' (3 mm)' : ''}</option>
                 <option value="totalsegmentator_full" disabled={!modelRequestAvailable}>TotalSegmentator Full{scan.modality === 'CT' ? ' (1.5 mm)' : ''}</option>
-                <option value="nnunet_custom" disabled>nnU-Net Custom (Unavailable)</option>
+                {(cardiacOptions.length === 0 || (cardiacRequested && !cardiacModel)) && (
+                  <option value="nnunet_custom" disabled>Cardiac MRI (Unavailable)</option>
+                )}
+                {cardiacOptions.map(({ id, label }) => (
+                  <option key={id} value={`nnunet_custom:${id}`}>{label}</option>
+                ))}
                 <option value="intensity_otsu">Adaptive Otsu (PET / SPECT / Non-CT)</option>
               </select>
             </div>

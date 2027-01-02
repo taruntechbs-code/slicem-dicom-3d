@@ -4,6 +4,7 @@ Supported engines:
 - phantom_threshold: Deterministic HU/intensity thresholding for phantoms and unit testing.
 - totalsegmentator_fast: Fast multi-organ deep CNN inference (TotalSegmentator).
 - totalsegmentator_full: Full-resolution multi-organ deep CNN inference.
+- nnunet_custom: Single-phase short-axis cardiac MRI with a local nnU-Net checkpoint.
 
 Topology Cleanup:
 - Connected-component analysis on discrete multi-label masks via SimpleITK.
@@ -27,8 +28,10 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import numpy as np
 import SimpleITK as sitk
 
+from app import config
+from app.core.cardiac import CARDIAC_ENGINE, CARDIAC_LABELS, PRETRAINED_MODEL, require_cardiac_model
 from app.core.geometry import canonical_dicom_modality
-from app.core.label_alignment import Grid, align_external_labels, validate_reference_grid
+from app.core.label_alignment import Grid, align_external_labels, align_nifti_labels, read_nifti_grid, validate_reference_grid
 from app.core.segmentation_policy import (
     Acquisition,
     MODEL_ENGINES,
@@ -365,6 +368,54 @@ def _segment_totalsegmentator(
     return labels, names, device
 
 
+def _segment_cardiac(
+    volume_path: Path, model_path: Path, reference: sitk.Image, reference_grid: Grid,
+    job_callback: Optional[Callable[[int, str], None]], device_warnings: list[str],
+) -> tuple[sitk.Image, str, float | None]:
+    device = "mps" if _select_model_device() == "mps" else "cpu"
+    env = {**os.environ, "OMP_NUM_THREADS": "4", "MKL_NUM_THREADS": "4", "PYTORCH_ENABLE_MPS_FALLBACK": "0"}
+    with _model_worker_lock, TemporaryDirectory(prefix=".cardiac-", dir=volume_path.parent) as output_dir:
+        out_path = Path(output_dir) / "labels.nii.gz"
+        command = [
+            sys.executable, "-B", "-m", "app.core.cardiac_worker", "--model", str(model_path),
+            "--input", str(volume_path), "--output", str(Path(output_dir) / "labels"),
+        ]
+
+        def predict(selected_device: str) -> subprocess.CompletedProcess:
+            try:
+                return subprocess.run(
+                    [*command, "--device", selected_device], cwd=config.BACKEND_DIR,
+                    capture_output=True, text=True, env=env,
+                )
+            except OSError:
+                raise SegmentationResultError("The cardiac nnU-Net worker could not be started.", 503) from None
+
+        if job_callback:
+            job_callback(35, f"Running cardiac nnU-Net ({device})...")
+        proc = predict(device)
+        if proc.returncode != 0 and device == "mps":
+            logger.warning("Cardiac nnU-Net MPS inference failed (code %d), retrying on CPU.", proc.returncode)
+            device = "cpu"
+            out_path.unlink(missing_ok=True)
+            if job_callback:
+                job_callback(40, "Retrying cardiac nnU-Net on CPU...")
+            proc = predict(device)
+            device_warnings.append("MPS inference failed. This result was computed on CPU.")
+        if proc.returncode != 0:
+            raise SegmentationResultError(f"Cardiac nnU-Net inference failed (code {proc.returncode}).")
+        try:
+            telemetry = json.loads(proc.stdout.splitlines()[-1])
+            if telemetry["device"] != device:
+                raise ValueError("Device mismatch")
+            peak_mps = telemetry["sampled_mps_driver_mib"]
+        except (ValueError, IndexError, KeyError, TypeError):
+            raise SegmentationResultError("The cardiac nnU-Net inference device could not be verified.") from None
+        labels, _ = align_nifti_labels(
+            out_path, reference, reference_grid, class_map=CARDIAC_LABELS, allow_resampling=False,
+        )
+    return labels, device, peak_mps
+
+
 @dataclass(frozen=True)
 class SegmentationPlan:
     volume_path: Path
@@ -375,6 +426,7 @@ class SegmentationPlan:
     roi_subset: Optional[List[str]]
     model_task: Optional[Tuple[str, Dict[int, str]]]
     fallback_reason: Optional[str]
+    cardiac_model_path: Path | None = None
 
 
 def prepare_segmentation(
@@ -384,6 +436,7 @@ def prepare_segmentation(
     task: Optional[str] = None,
     *,
     report: Optional[CaseReport] = None,
+    cardiac_model: str | None = None,
 ) -> SegmentationPlan:
     """Resolve server-owned acquisition metadata and validate the request once."""
     if report is None:
@@ -398,9 +451,16 @@ def prepare_segmentation(
     requested_engine = engine
     model_task = None
     fallback_reason = None
-    if engine == "nnunet_custom":
-        raise SegmentationRequestError("The custom nnU-Net engine is unavailable.", 503)
-    if engine in MODEL_ENGINES:
+    model_path = None
+    if cardiac_model is not None and engine != CARDIAC_ENGINE:
+        raise SegmentationRequestError("A cardiac model can only be selected with the cardiac nnU-Net engine.")
+    if engine == CARDIAC_ENGINE:
+        if task is not None or roi_subset:
+            raise SegmentationRequestError("The cardiac model segments all three cardiac structures together.")
+        model_id = PRETRAINED_MODEL if cardiac_model is None else cardiac_model
+        model_path = require_cardiac_model(acquisition, model_id)
+        model_task = (model_id, CARDIAC_LABELS)
+    elif engine in MODEL_ENGINES:
         if acquisition.modality in VOLUMETRIC_FALLBACK and task is None and not roi_subset:
             engine = "intensity_otsu"
             fallback_reason = (
@@ -426,7 +486,14 @@ def prepare_segmentation(
         vol_path = case_dir / "volume_iso.nii.gz"
     if not vol_path.is_file():
         raise SegmentationRequestError("Segmentation requires a corrected or isotropic volume. Run Correct first.")
-    return SegmentationPlan(vol_path, report, acquisition, requested_engine, engine, roi_subset, model_task, fallback_reason)
+    if engine == CARDIAC_ENGINE:
+        try:
+            read_nifti_grid(vol_path)
+        except SegmentationResultError:
+            raise SegmentationRequestError("Cardiac segmentation requires a valid 3D patient-space volume.") from None
+    return SegmentationPlan(
+        vol_path, report, acquisition, requested_engine, engine, roi_subset, model_task, fallback_reason, model_path,
+    )
 
 
 def run_segmentation(
@@ -469,6 +536,7 @@ def execute_segmentation(
     if job_callback:
         job_callback(30, f"Executing segmentation engine '{engine}'...")
     actual_device = "cpu"
+    peak_mps = None
     device_warnings = []
     if engine == "phantom_threshold":
         raw_label_img, label_names = _segment_phantom_threshold(volume_img, acquisition)
@@ -476,6 +544,13 @@ def execute_segmentation(
         raw_label_img, label_names = _segment_ct_bone_threshold(volume_img)
     elif engine == "intensity_otsu":
         raw_label_img, label_names = _segment_intensity_otsu(volume_img, acquisition.modality)
+    elif engine == CARDIAC_ENGINE:
+        if config.public_demo() or plan.cardiac_model_path is None:
+            raise SegmentationRequestError("Cardiac segmentation requires an installed model in a private workspace.", 403)
+        raw_label_img, actual_device, peak_mps = _segment_cardiac(
+            vol_path, plan.cardiac_model_path, volume_img, reference_grid, job_callback, device_warnings,
+        )
+        label_names = CARDIAC_LABELS
     else:
         raw_label_img, label_names, actual_device = _segment_totalsegmentator(
             volume_path=vol_path,
@@ -590,8 +665,7 @@ def execute_segmentation(
     report.segmentation.task = plan.model_task[0] if plan.model_task else None
     report.segmentation.fallback_reason = plan.fallback_reason
     report.segmentation.runtime_sec = runtime_sec
-    # The worker process does not observe an external model's allocator.
-    report.segmentation.peak_vram_mb = None
+    report.segmentation.peak_vram_mb = peak_mps
     report.segmentation.device = actual_device
     report.segmentation.device_used = actual_device
     report.segmentation.warnings = topology_warnings + device_warnings

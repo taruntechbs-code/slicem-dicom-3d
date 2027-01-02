@@ -202,7 +202,7 @@ def _humanize_engine_name(engine: Optional[str]) -> str:
         "phantom_threshold": "Phantom Threshold",
         "totalsegmentator_fast": "TotalSegmentator (Fast)",
         "totalsegmentator_full": "TotalSegmentator (Full)",
-        "nnunet_custom": "nnU-Net Custom (ACDC)",
+        "nnunet_custom": "Cardiac MRI (nnU-Net)",
         "intensity_otsu": "Adaptive Otsu Threshold",
     }
     return mapping.get(engine, clean_pdf_text(engine).title())

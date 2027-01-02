@@ -45,6 +45,7 @@ Thumbs.db
 *.pt
 *.bin
 *.onnx
+*.safetensors
 
 # Local test data
 Test zip files/

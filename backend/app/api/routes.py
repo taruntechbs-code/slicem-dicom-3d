@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field
 import SimpleITK as sitk
 
 from app import config
+from app.core.cardiac import CARDIAC_ENGINE, CARDIAC_MODELS
 from app.core.analytics import compute_structure_analytics
 from app.core.case_storage import (
     CORRECTED, JOB, JOURNAL, MESHED, REPORT, SEGMENTED, CaseBusy, lock_case, publish_case, stage_case, write_job,
@@ -174,6 +175,7 @@ class SegmentRequest(BaseModel):
     roi_subset: Optional[List[str]] = Field(default=None, description="Optional ROI structure subset")
     sync: bool = Field(default=False, description="Whether to run synchronously instead of background task")
     task: Optional[str] = Field(default=None, description="Optional TotalSegmentator task override (e.g. total, total_mr, breasts, heartchambers_highres)")
+    cardiac_model: Optional[str] = Field(default=None, description="Installed cardiac checkpoint ID for nnunet_custom")
 
 
 @router.get("/health", response_model=HealthResponse)
@@ -649,6 +651,23 @@ def _run_segment_task(
             _update_segment_job(case_dir, "failed", 100, "Segmentation failed unexpectedly.", error="Segmentation failed unexpectedly.")
 
 
+@router.get("/cases/{case_id}/cardiac-models")
+def get_case_cardiac_models(case_id: str) -> list[dict[str, str]]:
+    """List installed cardiac checkpoints that can run on this corrected case."""
+    if config.public_demo():
+        return []
+    case_dir = config.WORKSPACE_DIR / case_id
+    report = _require_accepted_ingestion(case_id)
+    result = []
+    for model_id, label in CARDIAC_MODELS.items():
+        try:
+            prepare_segmentation(case_dir, CARDIAC_ENGINE, report=report, cardiac_model=model_id)
+        except SegmentationRequestError:
+            continue
+        result.append({"id": model_id, "label": label})
+    return result
+
+
 @router.post("/cases/{case_id}/segment")
 def start_segmentation(
     case_id: str, background_tasks: BackgroundTasks,
@@ -661,7 +680,9 @@ def start_segmentation(
     try:
         report = _require_accepted_ingestion(case_id)
         try:
-            plan = prepare_segmentation(case_dir, req.engine, req.roi_subset, req.task, report=report)
+            plan = prepare_segmentation(
+                case_dir, req.engine, req.roi_subset, req.task, report=report, cardiac_model=req.cardiac_model,
+            )
         except SegmentationRequestError as exc:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
         is_sync = req.sync if sync is None else sync
@@ -982,7 +1003,7 @@ def export_case_bundle(case_id: str) -> Response:
             path = case_dir / asset
             if (
                 Path(asset).parent == Path("meshes") and path.is_file() and not path.is_symlink()
-                and path.resolve().parent == (case_dir / "meshes").absolute()
+                and path.resolve().parent == case_dir.resolve() / "meshes"
                 and path.suffix.lower() in {".stl", ".obj", ".glb"}
             ):
                 zf.write(path, arcname=f"{case_id}/{asset}")

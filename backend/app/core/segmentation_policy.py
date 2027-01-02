@@ -48,6 +48,7 @@ class Acquisition:
     modality: str
     intensity_unit: IntensityUnit
     synthetic_phantom: bool
+    cardiac_short_axis: bool = False
 
     @property
     def calibrated_hu(self) -> bool:
@@ -91,7 +92,10 @@ def resolve_acquisition(case_dir: Path, report: CaseReport) -> Acquisition:
             units.add(value)
     if len(units) > 1 or ("HU" in units and modality != "CT"):
         raise SegmentationRequestError("Conflicting persisted intensity calibration. Re-ingest the original series.")
-    return Acquisition(modality, "HU" if "HU" in units else "generic", meta.get("synthetic_phantom") is True)
+    return Acquisition(
+        modality, "HU" if "HU" in units else "generic",
+        meta.get("synthetic_phantom") is True, meta.get("cardiac_short_axis") is True,
+    )
 
 
 def has_hu_units(case_dir: Path, report: CaseReport) -> bool:

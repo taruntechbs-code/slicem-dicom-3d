@@ -246,7 +246,25 @@ Changes to the backend and deployment files on GitHub `main` trigger the Hugging
 
 ---
 
-## 6. ACDC Cardiac MRI Fine-Tuning (12 GB NVIDIA GPU)
+## 6. Cardiac MRI with nnU-Net
+
+In a private workspace, import a **single phase** from a short-axis cine MRI stack, then run Correct and select **Cardiac MRI (ACDC Pretrained)** in Segment. For a stack that is already spatially aligned, leave slice-motion correction off. Cardiac options appear when the accepted DICOM series is marked short-axis (for example, `SAX` or `Short Axis` in Series Description or Protocol Name), a valid corrected volume exists and compatible weights are installed. Re-import earlier cases to record the short-axis flag. SliceM uses the same overlay, topology checks, patient-space mesh exports and reports for the RV cavity, LV myocardium and LV cavity. The report's segmentation task identifies the selected checkpoint.
+
+The [MIC-DKFZ ACDC model](https://huggingface.co/MIC-DKFZ/nnUNet_acdc) and its training data are published under CC BY-NC-SA 4.0. ACDC terms restrict use to non-commercial scientific research. Cite Bernard et al. ([IEEE TMI 2018](https://doi.org/10.1109/TMI.2018.2837502)) and nnU-Net ([Nature Methods 2021](https://doi.org/10.1038/s41592-020-01008-z)) as applicable. The model was trained on end-diastole and end-systole volumes. The workflow evaluates one supplied phase at a time.
+
+### Private checkpoint setup
+
+Install the optional inference runtime in the backend environment if needed (`nnunetv2==2.8.1`, PyTorch and `safetensors`). Install these three files from the [pinned ResEnc M 3D full-resolution folder](https://huggingface.co/MIC-DKFZ/nnUNet_acdc/tree/24e83e8a437611ebd8929d7eb5b62e4fd359075c/Dataset027_ACDC/nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres) under `~/.slicem/cardiac-models/acdc-pretrained/`:
+
+```text
+dataset.json
+plans.json
+fold_all/checkpoint_final.safetensors
+```
+
+The bundle uses 194.2 MiB. SliceM verifies all three file digests, runs nnU-Net sequentially on MPS when available, and retries failed MPS runs on CPU. Inference uses local files. The public demo has no cardiac inference. To use a different private model directory, set `SLICEM_CARDIAC_MODELS_DIR` to an absolute path outside the checkout. A future trained model can be placed under the separate `acdc-custom/` folder with the same layout and its own `plans.json` and `dataset.json`. The custom option requires compatible 3D full-resolution, single-channel MRI Safetensors weights with the same class IDs. It is selected independently of the official checkpoint.
+
+### Optional ACDC training workflow
 
 ### 1. Dataset Preparation
 Convert standard ACDC challenge training folders into nnU-Net v2 `Dataset501_ACDC` format:

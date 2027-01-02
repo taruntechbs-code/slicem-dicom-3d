@@ -16,6 +16,7 @@ from datetime import datetime
 import json
 import logging
 from pathlib import Path
+import re
 import time
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
@@ -811,6 +812,13 @@ def analyze_dicom_series(
     np.save(str(volume_path), raw_volume)
 
     intensity_unit = "HU" if all(s.calibrated_hu for s in sorted_slices) else "generic"
+    # Persist only the classification, since protocol descriptions may contain identifying text.
+    short_axis = re.compile(r"\b(?:sax\d*|short[\W_]*axis|cine[\W_]*sa|sa[\W_]*cine)\b", re.IGNORECASE)
+    cardiac_short_axis = first_slice.modality == "MRI" and all(
+        any(short_axis.search(str(s.ds.get(key, "")).replace("_", " "))
+            for key in ("SeriesDescription", "ProtocolName"))
+        for s in sorted_slices
+    )
     # Save geometry_meta.json
     meta = {
         "case_id": case_id,
@@ -818,6 +826,7 @@ def analyze_dicom_series(
         "modality": first_slice.modality,
         "intensity_unit": intensity_unit,
         "synthetic_phantom": synthetic_phantom,
+        "cardiac_short_axis": cardiac_short_axis,
         "pixel_spacing_mm": first_slice.pixel_spacing,
         "measured_spacing_mm": measured_spacing_mm,
         "declared_thickness_mm": declared_thickness_mm,

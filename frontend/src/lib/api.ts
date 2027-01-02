@@ -23,6 +23,7 @@ export interface CorrectionOptions {
 
 export interface SegmentOptions {
   engine?: string;
+  cardiac_model?: string;
   roi_subset?: string[] | null;
   sync?: boolean;
 }
@@ -33,6 +34,11 @@ export interface SegmentJobStatus {
   message: string;
   error?: string | null;
   updated_at?: string;
+}
+
+export interface CardiacModelOption {
+  id: string;
+  label: string;
 }
 
 export interface SegmentStatusResponse {
@@ -126,6 +132,9 @@ export const api = {
 
   getCaseReport: (caseId: string): Promise<CaseReport> =>
     fetchJson<CaseReport>(`/api/cases/${encodeURIComponent(caseId)}/report`),
+
+  getCaseCardiacModels: (caseId: string): Promise<CardiacModelOption[]> =>
+    fetchJson<CardiacModelOption[]>(`/api/cases/${encodeURIComponent(caseId)}/cardiac-models`),
 
   /**
    * Generate a synthetic CT phantom and run Phase 1 geometry verification.

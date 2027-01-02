@@ -104,7 +104,7 @@ class SegmentationReport(BaseModel):
         default=None,
         description="Identifier of segmentation model/checkpoint used",
     )
-    task: Optional[str] = Field(default=None, description="TotalSegmentator task actually used")
+    task: Optional[str] = Field(default=None, description="Model task or cardiac checkpoint actually used")
     requested_engine: Optional[str] = Field(default=None, description="Requested engine when automatic fallback was used")
     runtime_sec: Optional[float] = Field(
         default=None,
